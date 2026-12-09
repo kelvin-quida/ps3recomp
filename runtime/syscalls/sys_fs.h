@@ -87,15 +87,18 @@ extern "C" {
 
 /* File descriptor entry */
 typedef struct sys_fs_fd_info {
-    int    active;
-    FILE*  fp;
-    char   path[512];  /* host path */
-    int    flags;
+    int      active;
+    FILE*    fp;
+    int      iso_handle;
+    uint64_t iso_pos;
+    char     path[512];  /* host path */
+    int      flags;
 } sys_fs_fd_info;
 
 /* Directory descriptor entry */
 typedef struct sys_fs_dir_info {
     int    active;
+    int    iso_dir;
     char   path[512];
 
 #ifdef _WIN32

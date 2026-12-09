@@ -70,13 +70,57 @@ static void fs_slot_unlock(void) { pthread_mutex_unlock(&s_fs_slot_lock); }
 #ifdef _MSC_VER
 FILE* ppu_cellfs_file_for_fd_absent(int fd) { (void)fd; return NULL; }
 FILE* ppu_cellfs_file_for_fd(int fd);
+int   ppu_cellfs_iso_read_absent(int fd, void* dst, uint64_t size, uint64_t* nread_out) { (void)fd; (void)dst; (void)size; (void)nread_out; return -1; }
+int   ppu_cellfs_iso_lseek_absent(int fd, int64_t off, int whence, int64_t* new_pos) { (void)fd; (void)off; (void)whence; (void)new_pos; return -1; }
+int   ppu_cellfs_iso_fstat_size_absent(int fd, uint64_t* out_size) { (void)fd; (void)out_size; return -1; }
+int   ppu_cellfs_iso_read(int fd, void* dst, uint64_t size, uint64_t* nread_out);
+int   ppu_cellfs_iso_lseek(int fd, int64_t off, int whence, int64_t* new_pos);
+int   ppu_cellfs_iso_fstat_size(int fd, uint64_t* out_size);
+int     ps3_iso_stat_absent(const char* p, uint64_t* s, int* d) { (void)p; (void)s; (void)d; return -1; }
+int     ps3_iso_open_absent(const char* p) { (void)p; return -1; }
+void    ps3_iso_close_absent(int h) { (void)h; }
+int64_t ps3_iso_size_absent(int h) { (void)h; return -1; }
+int64_t ps3_iso_pread_absent(int h, uint64_t o, void* b, uint64_t n) { (void)h; (void)o; (void)b; (void)n; return -1; }
+int     ps3_iso_opendir_absent(const char* p) { (void)p; return -1; }
+int     ps3_iso_readdir_absent(int d, char* n, size_t c, int* id, uint64_t* sz) { (void)d; (void)n; (void)c; (void)id; (void)sz; return 0; }
+void    ps3_iso_closedir_absent(int d) { (void)d; }
+int     ps3_iso_stat(const char*, uint64_t*, int*);
+int     ps3_iso_open(const char*);
+void    ps3_iso_close(int);
+int64_t ps3_iso_size(int);
+int64_t ps3_iso_pread(int, uint64_t, void*, uint64_t);
+int     ps3_iso_opendir(const char*);
+int     ps3_iso_readdir(int, char*, size_t, int*, uint64_t*);
+void    ps3_iso_closedir(int);
 #  ifdef _M_IX86
 #    pragma comment(linker, "/alternatename:_ppu_cellfs_file_for_fd=_ppu_cellfs_file_for_fd_absent")
 #  else
 #    pragma comment(linker, "/alternatename:ppu_cellfs_file_for_fd=ppu_cellfs_file_for_fd_absent")
+#    pragma comment(linker, "/alternatename:ppu_cellfs_iso_read=ppu_cellfs_iso_read_absent")
+#    pragma comment(linker, "/alternatename:ppu_cellfs_iso_lseek=ppu_cellfs_iso_lseek_absent")
+#    pragma comment(linker, "/alternatename:ppu_cellfs_iso_fstat_size=ppu_cellfs_iso_fstat_size_absent")
+#    pragma comment(linker, "/alternatename:ps3_iso_stat=ps3_iso_stat_absent")
+#    pragma comment(linker, "/alternatename:ps3_iso_open=ps3_iso_open_absent")
+#    pragma comment(linker, "/alternatename:ps3_iso_close=ps3_iso_close_absent")
+#    pragma comment(linker, "/alternatename:ps3_iso_size=ps3_iso_size_absent")
+#    pragma comment(linker, "/alternatename:ps3_iso_pread=ps3_iso_pread_absent")
+#    pragma comment(linker, "/alternatename:ps3_iso_opendir=ps3_iso_opendir_absent")
+#    pragma comment(linker, "/alternatename:ps3_iso_readdir=ps3_iso_readdir_absent")
+#    pragma comment(linker, "/alternatename:ps3_iso_closedir=ps3_iso_closedir_absent")
 #  endif
 #else
 __attribute__((weak)) FILE* ppu_cellfs_file_for_fd(int fd) { (void)fd; return NULL; }
+__attribute__((weak)) int   ppu_cellfs_iso_read(int fd, void* dst, uint64_t size, uint64_t* nread_out) { (void)fd; (void)dst; (void)size; (void)nread_out; return -1; }
+__attribute__((weak)) int   ppu_cellfs_iso_lseek(int fd, int64_t off, int whence, int64_t* new_pos) { (void)fd; (void)off; (void)whence; (void)new_pos; return -1; }
+__attribute__((weak)) int   ppu_cellfs_iso_fstat_size(int fd, uint64_t* out_size) { (void)fd; (void)out_size; return -1; }
+__attribute__((weak)) int     ps3_iso_stat(const char* p, uint64_t* s, int* d) { (void)p; (void)s; (void)d; return -1; }
+__attribute__((weak)) int     ps3_iso_open(const char* p) { (void)p; return -1; }
+__attribute__((weak)) void    ps3_iso_close(int h) { (void)h; }
+__attribute__((weak)) int64_t ps3_iso_size(int h) { (void)h; return -1; }
+__attribute__((weak)) int64_t ps3_iso_pread(int h, uint64_t o, void* b, uint64_t n) { (void)h; (void)o; (void)b; (void)n; return -1; }
+__attribute__((weak)) int     ps3_iso_opendir(const char* p) { (void)p; return -1; }
+__attribute__((weak)) int     ps3_iso_readdir(int d, char* n, size_t c, int* id, uint64_t* sz) { (void)d; (void)n; (void)c; (void)id; (void)sz; return 0; }
+__attribute__((weak)) void    ps3_iso_closedir(int d) { (void)d; }
 #endif
 
 static FILE* sys_fs_bridge_file(int fd) { return ppu_cellfs_file_for_fd(fd); }
@@ -540,6 +584,35 @@ int64_t sys_fs_open(ppu_context* ctx)
     }
 
     if (!fp) {
+        if (access == CELL_FS_O_RDONLY && !(flags & (CELL_FS_O_CREAT | CELL_FS_O_TRUNC))) {
+            int ih = ps3_iso_open(ps3_path);
+            if (ih == -2) {
+                return (int64_t)(int32_t)CELL_EISDIR;
+            }
+            if (ih > 0) {
+                fs_slot_lock();
+                int slot = -1;
+                for (int i = 0; i < SYS_FS_FD_MAX; i++) {
+                    if (!g_sys_fs_fds[i].active && !sys_fs_bridge_file(i + 3)) { slot = i; break; }
+                }
+                if (slot < 0) {
+                    fs_slot_unlock();
+                    ps3_iso_close(ih);
+                    return (int64_t)(int32_t)CELL_EMFILE;
+                }
+                sys_fs_fd_info* f = &g_sys_fs_fds[slot];
+                f->fp         = NULL;
+                f->iso_handle = ih;
+                f->iso_pos    = 0;
+                f->flags      = flags;
+                strncpy(f->path, ps3_path, sizeof(f->path) - 1);
+                f->path[sizeof(f->path) - 1] = '\0';
+                f->active     = 1;
+                fs_slot_unlock();
+                write_be32(fd_out, (uint32_t)(slot + 3));
+                return CELL_OK;
+            }
+        }
         { struct stat _s2; int _ex = (stat(host_path,&_s2)==0);
           fprintf(stderr, "[sys_fs] open FAILED: %s (errno=%d %s, exists=%d, size=%lld)\n",
                   host_path, errno, strerror(errno), _ex, _ex?(long long)_s2.st_size:-1LL); }
@@ -560,7 +633,9 @@ int64_t sys_fs_open(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EMFILE;
     }
     sys_fs_fd_info* f = &g_sys_fs_fds[slot];
-    f->fp     = fp;
+    f->fp         = fp;
+    f->iso_handle = 0;
+    f->iso_pos    = 0;
     f->flags  = flags;
     strncpy(f->path, host_path, sizeof(f->path) - 1);
     f->path[sizeof(f->path) - 1] = '\0';
@@ -593,6 +668,25 @@ int64_t sys_fs_read(ppu_context* ctx)
 
     int slot = fd - 3;
     sys_fs_fd_info* f = (slot >= 0 && slot < SYS_FS_FD_MAX) ? &g_sys_fs_fds[slot] : NULL;
+    if (f && f->active && f->iso_handle > 0) {
+        void* buf = vm_to_host(buf_addr);
+        if (size) vm_commit(buf_addr, (uint32_t)size);
+        vm_note_write(buf_addr, (size_t)size);
+        int64_t r = ps3_iso_pread(f->iso_handle, f->iso_pos, buf, size);
+        uint64_t nread = (r > 0) ? (uint64_t)r : 0;
+        f->iso_pos += nread;
+        if (nread_addr != 0) write_be64(nread_addr, nread);
+        return CELL_OK;
+    }
+    if (!(f && f->active) && !sys_fs_bridge_file(fd)) {
+        void* buf = vm_to_host(buf_addr);
+        if (size) vm_commit(buf_addr, (uint32_t)size);
+        uint64_t nread = 0;
+        if (ppu_cellfs_iso_read(fd, buf, size, &nread) == 0) {
+            if (nread_addr != 0) write_be64(nread_addr, nread);
+            return CELL_OK;
+        }
+    }
     /* Own table first; otherwise the same fd opened through cellFs (one fd
      * space on hardware; see the bridge note at the top of this file). */
     FILE* fp = (f && f->active) ? f->fp : sys_fs_bridge_file(fd);
@@ -710,8 +804,12 @@ int64_t sys_fs_close(ppu_context* ctx)
 
     if (f->fp)
         fclose(f->fp);
+    if (f->iso_handle > 0)
+        ps3_iso_close(f->iso_handle);
     fs_slot_lock();     /* hand the slot back once the stream is closed */
     f->fp = NULL;
+    f->iso_handle = 0;
+    f->iso_pos = 0;
     f->active = 0;
     fs_slot_unlock();
 
@@ -735,6 +833,26 @@ int64_t sys_fs_lseek(ppu_context* ctx)
 
     int slot = fd - 3;
     sys_fs_fd_info* f = (slot >= 0 && slot < SYS_FS_FD_MAX) ? &g_sys_fs_fds[slot] : NULL;
+    if (f && f->active && f->iso_handle > 0) {
+        int64_t sz = ps3_iso_size(f->iso_handle);
+        if (sz < 0) return (int64_t)(int32_t)CELL_EBADF;
+        int64_t base = (whence == CELL_FS_SEEK_SET) ? 0
+                     : (whence == CELL_FS_SEEK_CUR) ? (int64_t)f->iso_pos
+                     : (whence == CELL_FS_SEEK_END) ? sz : -1;
+        if (base < 0 || base + offset < 0) return (int64_t)(int32_t)CELL_EINVAL;
+        f->iso_pos = (uint64_t)(base + offset);
+        if (pos_addr != 0) write_be64(pos_addr, f->iso_pos);
+        return CELL_OK;
+    }
+    if (!(f && f->active) && !sys_fs_bridge_file(fd)) {
+        int64_t new_pos = 0;
+        int br = ppu_cellfs_iso_lseek(fd, offset, whence, &new_pos);
+        if (br == 0) {
+            if (pos_addr != 0) write_be64(pos_addr, (uint64_t)new_pos);
+            return CELL_OK;
+        }
+        if (br == -2) return (int64_t)(int32_t)CELL_EINVAL;
+    }
     FILE* fp = (f && f->active) ? f->fp : sys_fs_bridge_file(fd);
     if (!fp) {
         /* Invalid fd — return position 0 instead of EBADF.
@@ -837,6 +955,20 @@ int64_t sys_fs_stat(ppu_context* ctx)
     if (stat(host_path, &st) != 0)
 #endif
     {
+        uint64_t iso_sz = 0; int iso_dir = 0;
+        if (ps3_iso_stat(ps3_path, &iso_sz, &iso_dir) == 0) {
+            uint32_t mode = CELL_FS_S_IRUSR | CELL_FS_S_IRGRP | CELL_FS_S_IROTH |
+                            (iso_dir ? (CELL_FS_S_IFDIR | CELL_FS_S_IXUSR) : CELL_FS_S_IFREG);
+            write_be32(stat_addr + 0x00, mode);
+            write_be32(stat_addr + 0x04, 0);
+            write_be32(stat_addr + 0x08, 0);
+            write_be64(stat_addr + 0x0C, 0);
+            write_be64(stat_addr + 0x14, 0);
+            write_be64(stat_addr + 0x1C, 0);
+            write_be64(stat_addr + 0x24, iso_sz);
+            write_be64(stat_addr + 0x2C, 4096ULL);
+            return CELL_OK;
+        }
         return (int64_t)(int32_t)CELL_ENOENT;
     }
 
@@ -857,6 +989,33 @@ int64_t sys_fs_fstat(ppu_context* ctx)
 
     int slot = fd - 3;
     sys_fs_fd_info* f = (slot >= 0 && slot < SYS_FS_FD_MAX) ? &g_sys_fs_fds[slot] : NULL;
+    if (f && f->active && f->iso_handle > 0) {
+        int64_t sz = ps3_iso_size(f->iso_handle);
+        if (sz < 0) return (int64_t)(int32_t)CELL_EBADF;
+        write_be32(stat_addr + 0x00, CELL_FS_S_IFREG | CELL_FS_S_IRUSR | CELL_FS_S_IRGRP | CELL_FS_S_IROTH);
+        write_be32(stat_addr + 0x04, 0);
+        write_be32(stat_addr + 0x08, 0);
+        write_be64(stat_addr + 0x0C, 0);
+        write_be64(stat_addr + 0x14, 0);
+        write_be64(stat_addr + 0x1C, 0);
+        write_be64(stat_addr + 0x24, (uint64_t)sz);
+        write_be64(stat_addr + 0x2C, 4096ULL);
+        return CELL_OK;
+    }
+    if (!(f && f->active) && !sys_fs_bridge_file(fd)) {
+        uint64_t iso_sz = 0;
+        if (ppu_cellfs_iso_fstat_size(fd, &iso_sz) == 0) {
+            write_be32(stat_addr + 0x00, CELL_FS_S_IFREG | CELL_FS_S_IRUSR | CELL_FS_S_IRGRP | CELL_FS_S_IROTH);
+            write_be32(stat_addr + 0x04, 0);
+            write_be32(stat_addr + 0x08, 0);
+            write_be64(stat_addr + 0x0C, 0);
+            write_be64(stat_addr + 0x14, 0);
+            write_be64(stat_addr + 0x1C, 0);
+            write_be64(stat_addr + 0x24, iso_sz);
+            write_be64(stat_addr + 0x2C, 4096ULL);
+            return CELL_OK;
+        }
+    }
     FILE* fp = (f && f->active) ? f->fp : sys_fs_bridge_file(fd);
     if (!fp)
         return (int64_t)(int32_t)CELL_EBADF;
@@ -903,8 +1062,27 @@ int64_t sys_fs_opendir(ppu_context* ctx)
     WIN32_FIND_DATAA find_data;
     snprintf(search_path, sizeof(search_path), "%s\\*", host_path);
     HANDLE find_handle = FindFirstFileA(search_path, &find_data);
-    if (find_handle == INVALID_HANDLE_VALUE)
+    if (find_handle == INVALID_HANDLE_VALUE) {
+        int idh = ps3_iso_opendir(ps3_path);
+        if (idh > 0) {
+            fs_slot_lock();
+            int slot = -1;
+            for (int i = 0; i < SYS_FS_DIR_MAX; i++) {
+                if (!g_sys_fs_dirs[i].active) { slot = i; break; }
+            }
+            if (slot < 0) { fs_slot_unlock(); ps3_iso_closedir(idh); return (int64_t)(int32_t)CELL_EMFILE; }
+            sys_fs_dir_info* d = &g_sys_fs_dirs[slot];
+            memset(d, 0, sizeof(*d));
+            d->iso_dir = idh;
+            d->find_handle = INVALID_HANDLE_VALUE;
+            strncpy(d->path, ps3_path, sizeof(d->path) - 1);
+            d->active = 1;
+            fs_slot_unlock();
+            write_be32(fd_out, (uint32_t)(slot + 1));
+            return CELL_OK;
+        }
         return (int64_t)(int32_t)CELL_ENOENT;
+    }
 #else
     DIR* dp = opendir(host_path);
     if (!dp)
@@ -969,6 +1147,16 @@ int64_t sys_fs_readdir(ppu_context* ctx)
     const char* name = NULL;
     int is_dir = 0;
 
+    char iso_name_buf[256];
+    if (d->iso_dir > 0) {
+        uint64_t esz = 0;
+        int r = ps3_iso_readdir(d->iso_dir, iso_name_buf, sizeof(iso_name_buf), &is_dir, &esz);
+        if (r <= 0) {
+            if (nread_addr != 0) write_be64(nread_addr, 0);
+            return CELL_OK;
+        }
+        name = iso_name_buf;
+    } else
 #ifdef _WIN32
     if (d->first_read) {
         d->first_read = 0;
@@ -1029,6 +1217,8 @@ int64_t sys_fs_closedir(ppu_context* ctx)
     if (!d->active)
         return (int64_t)(int32_t)CELL_EBADF;
 
+    if (d->iso_dir > 0)
+        ps3_iso_closedir(d->iso_dir);
 #ifdef _WIN32
     if (d->find_handle != INVALID_HANDLE_VALUE)
         FindClose(d->find_handle);
@@ -1037,6 +1227,7 @@ int64_t sys_fs_closedir(ppu_context* ctx)
 #endif
 
     fs_slot_lock();     /* hand the slot back once the handle is closed */
+    d->iso_dir = 0;
     d->active = 0;
     fs_slot_unlock();
     return CELL_OK;

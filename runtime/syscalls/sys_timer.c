@@ -271,15 +271,26 @@ int64_t sys_timer_usleep(ppu_context* ctx)
         ppu_log_host_chain("usleep1ms"); } }
 
 #ifdef _WIN32
-    /* Use high-resolution sleep via waitable timer for better precision */
+    /* Use thread-local high-resolution waitable timer for >= 1 ms sleeps
+     * (avoids per-call Create/CloseHandle and Win11 ~15.6 ms timer alignment). */
     if (usec >= 1000) {
-        HANDLE timer = CreateWaitableTimerW(NULL, TRUE, NULL);
-        if (timer) {
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+        static __declspec(thread) HANDLE t_hr_timer = NULL;
+        static __declspec(thread) int    t_hr_init  = 0;
+        if (!t_hr_init) {
+            t_hr_init = 1;
+            t_hr_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                TIMER_ALL_ACCESS);
+            if (!t_hr_timer)
+                t_hr_timer = CreateWaitableTimerW(NULL, TRUE, NULL);
+        }
+        if (t_hr_timer) {
             LARGE_INTEGER due;
             due.QuadPart = -((LONGLONG)usec * 10); /* 100ns units, negative = relative */
-            SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
-            WaitForSingleObject(timer, INFINITE);
-            CloseHandle(timer);
+            SetWaitableTimer(t_hr_timer, &due, 0, NULL, NULL, FALSE);
+            WaitForSingleObject(t_hr_timer, INFINITE);
         } else {
             Sleep((DWORD)(usec / 1000));
         }

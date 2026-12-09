@@ -4726,7 +4726,11 @@ u32 cellGcmGetDefaultSegmentWordSize(void)
 /* Immediate flip — perform flip right now */
 s32 cellGcmSetFlipImmediate(u32 bufferId)
 {
-    printf("[cellGcmSys] SetFlipImmediate(bufferId=%u)\n", bufferId);
+    static int s_log_n = 0;
+    if (s_log_n < 16 || (s_log_n % 5000) == 0)
+        printf("[cellGcmSys] SetFlipImmediate(bufferId=%u)%s\n", bufferId,
+               s_log_n == 15 ? " (throttling further logs)" : "");
+    s_log_n++;
     return cellGcmSetFlipCommand(bufferId);
 }
 

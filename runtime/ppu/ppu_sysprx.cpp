@@ -457,6 +457,50 @@ static void sys_lwmutex_unlock(ppu_context* ctx)
  * handshakes, not long-term blocking. sys_lwcond_t is 8 bytes: +0x00 u32
  * lwmutex EA, +0x04 u32 lwcond queue id. Titles read +0x00 themselves (an
  * lwcond whose lwmutex reads 0 is treated as invalid). */
+#define LWC_HASH 4096u
+struct LwcWaiter { struct LwcWaiter* next; HANDLE ev; uint64_t tid; volatile long signaled; };
+static struct LwcSlot { volatile long addr; volatile long qlock;
+    struct LwcWaiter* qhead; struct LwcWaiter* qtail; } g_lwc[LWC_HASH];
+static volatile long g_lwc_tab_lock = 0;
+
+static struct LwcSlot* lwc_slot(uint32_t addr)
+{
+    if (!addr) return nullptr;
+    uint32_t h = (addr * 2654435761u) & (LWC_HASH - 1);
+    for (uint32_t i = 0; i < LWC_HASH; i++) {
+        uint32_t idx = (h + i) & (LWC_HASH - 1);
+        long cur = g_lwc[idx].addr;
+        if ((uint32_t)cur == addr) return &g_lwc[idx];
+        if (cur == 0) {
+            while (_InterlockedExchange(&g_lwc_tab_lock, 1)) YieldProcessor();
+            struct LwcSlot* r = nullptr;
+            if (g_lwc[idx].addr == 0) {
+                g_lwc[idx].qhead = NULL;
+                g_lwc[idx].qtail = NULL;
+                g_lwc[idx].qlock = 0;
+                g_lwc[idx].addr = (long)addr;
+                r = &g_lwc[idx];
+            } else if ((uint32_t)g_lwc[idx].addr == addr) {
+                r = &g_lwc[idx];
+            }
+            _InterlockedExchange(&g_lwc_tab_lock, 0);
+            if (r) return r;
+        }
+    }
+    return nullptr;
+}
+static inline void lwc_qlock(struct LwcSlot* cs)
+{
+    while (_InterlockedExchange(&cs->qlock, 1)) { while (cs->qlock) YieldProcessor(); }
+}
+static inline void lwc_qunlock(struct LwcSlot* cs) { _InterlockedExchange(&cs->qlock, 0); }
+static HANDLE lwc_thread_event(void)
+{
+    static thread_local HANDLE ev = NULL;
+    if (!ev) ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    return ev;
+}
+
 static void sys_lwcond_create(ppu_context* ctx)
 {
     static uint32_t s_lwcond_id = 0x4C000000u;
@@ -464,34 +508,134 @@ static void sys_lwcond_create(ppu_context* ctx)
     uint32_t lwmutex = (uint32_t)ctx->gpr[4];
     vm_write32(lwcond + 0x00, lwmutex);
     vm_write32(lwcond + 0x04, ++s_lwcond_id);
+    lwc_slot(lwcond);
     ctx->gpr[3] = 0;
 }
 static void sys_lwcond_destroy(ppu_context* ctx)    { ctx->gpr[3] = 0; }
-static void sys_lwcond_signal(ppu_context* ctx)     { ctx->gpr[3] = 0; }
-static void sys_lwcond_signal_all(ppu_context* ctx) { ctx->gpr[3] = 0; }
-static void sys_lwcond_signal_to(ppu_context* ctx)  { ctx->gpr[3] = 0; }
-/* Now that the lwmutex is REAL, a no-op wait that keeps holding it deadlocks the
- * signaler. Release the paired lwmutex, wait briefly, reacquire (poll-style: the
- * guest's while(!predicate) loop re-checks; signalers stay no-ops). Handles the
- * common single (non-recursive) hold. */
+static void sys_lwcond_signal(ppu_context* ctx)
+{
+    uint32_t lwcond = (uint32_t)ctx->gpr[3];
+    struct LwcSlot* cs = lwc_slot(lwcond);
+    if (cs) {
+        lwc_qlock(cs);
+        struct LwcWaiter* w = cs->qhead;
+        if (w) {
+            cs->qhead = w->next;
+            if (!cs->qhead) cs->qtail = NULL;
+            HANDLE ev = w->ev;
+            w->signaled = 1;
+            SetEvent(ev);
+        }
+        lwc_qunlock(cs);
+    }
+    ctx->gpr[3] = 0;
+}
+static void sys_lwcond_signal_all(ppu_context* ctx)
+{
+    uint32_t lwcond = (uint32_t)ctx->gpr[3];
+    struct LwcSlot* cs = lwc_slot(lwcond);
+    if (cs) {
+        lwc_qlock(cs);
+        struct LwcWaiter* w = cs->qhead;
+        cs->qhead = cs->qtail = NULL;
+        while (w) {
+            struct LwcWaiter* nx = w->next;
+            HANDLE ev = w->ev;
+            w->signaled = 1;
+            SetEvent(ev);
+            w = nx;
+        }
+        lwc_qunlock(cs);
+    }
+    ctx->gpr[3] = 0;
+}
+static void sys_lwcond_signal_to(ppu_context* ctx)
+{
+    uint32_t lwcond = (uint32_t)ctx->gpr[3];
+    uint64_t target = ctx->gpr[4];
+    struct LwcSlot* cs = lwc_slot(lwcond);
+    int found = 0;
+    if (cs) {
+        lwc_qlock(cs);
+        struct LwcWaiter* prev = NULL;
+        for (struct LwcWaiter* w = cs->qhead; w; prev = w, w = w->next) {
+            if (w->tid == target) {
+                if (prev) prev->next = w->next; else cs->qhead = w->next;
+                if (cs->qtail == w) cs->qtail = prev;
+                HANDLE ev = w->ev;
+                w->signaled = 1;
+                SetEvent(ev);
+                found = 1;
+                break;
+            }
+        }
+        lwc_qunlock(cs);
+    }
+    ctx->gpr[3] = found ? 0 : (uint64_t)(int64_t)(int32_t)0x80010002u; /* CELL_EPERM / not waiting -> ok/ENOENT */
+}
 static void sys_lwcond_wait(ppu_context* ctx)
 {
     uint32_t lwcond  = (uint32_t)ctx->gpr[3];
+    uint64_t timeout_us = ctx->gpr[4];
     uint32_t lwmutex = vm_read32(lwcond + 0x00);
     struct LwmSlot* sl = lwm_slot(lwmutex);
-    if (sl) {
+    struct LwcSlot* cs = lwc_slot(lwcond);
+    int timed_out = 0;
+    if (sl && cs) {
         uint32_t own = vm_read32(lwmutex + LWM_OWNER);
         uint32_t rc  = vm_read32(lwmutex + LWM_RECUR);
+
+        struct LwcWaiter w;
+        w.next = NULL;
+        w.ev = lwc_thread_event();
+        w.tid = (uint64_t)ctx->thread_id;
+        w.signaled = 0;
+
+        lwc_qlock(cs);
+        ResetEvent(w.ev);
+        if (cs->qtail) cs->qtail->next = &w; else cs->qhead = &w;
+        cs->qtail = &w;
+        lwc_qunlock(cs);
+
         vm_write32(lwmutex + LWM_RECUR, 0);
         vm_write32(lwmutex + LWM_OWNER, 0);
         ppu_thread_note_block(ctx->thread_id);
         lwm_release(sl);
-        Sleep(1);
+
+        const long long deadline = timeout_us ? lwm_now_us() + (long long)timeout_us : 0;
+        while (!w.signaled) {
+            DWORD ms = INFINITE;
+            if (timeout_us) {
+                const long long left = deadline - lwm_now_us();
+                if (left <= 0) {
+                    lwc_qlock(cs);
+                    if (!w.signaled) {
+                        struct LwcWaiter* prev = NULL;
+                        for (struct LwcWaiter* p = cs->qhead; p; prev = p, p = p->next) {
+                            if (p == &w) {
+                                if (prev) prev->next = w.next; else cs->qhead = w.next;
+                                if (cs->qtail == &w) cs->qtail = prev;
+                                break;
+                            }
+                        }
+                        timed_out = 1;
+                    }
+                    lwc_qunlock(cs);
+                    break;
+                }
+                const unsigned long long m = ((unsigned long long)left + 999) / 1000;
+                ms = m > 0xFFFFFFFEull ? 0xFFFFFFFEu : (DWORD)m;
+            }
+            WaitForSingleObject(w.ev, ms);
+        }
+
         lwm_acquire(sl, 0);
         vm_write32(lwmutex + LWM_OWNER, own);
         vm_write32(lwmutex + LWM_RECUR, rc ? rc : 1);
+    } else {
+        Sleep(1);
     }
-    ctx->gpr[3] = 0;
+    ctx->gpr[3] = timed_out ? (uint64_t)(int64_t)(int32_t)0x8001000Bu : 0;
 }
 
 /* sys_ppu_thread_get_id(vm::ptr<u64> id) -> *id = calling thread's real id.

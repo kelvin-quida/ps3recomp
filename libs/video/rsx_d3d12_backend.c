@@ -753,11 +753,6 @@ static int init_d3d12(u32 width, u32 height)
         return -1;
     }
 
-    /* Create D3D12 device: the high-performance (discrete) adapter first, as
-     * a NULL adapter usually lands on the integrated GPU of a dual-GPU laptop;
-     * then the default adapter; then WARP (rsx_d3d12_device.h). Set
-     * CELLMARK_IGPU to order the low-power one first (for A/B testing a
-     * suspected iGPU-driver stall). */
     if (rsx_d3d12_create_device(factory, &s_d3d.device, "d3d12 backend",
                                 getenv("CELLMARK_IGPU")
                                     ? DXGI_GPU_PREFERENCE_MINIMUM_POWER
