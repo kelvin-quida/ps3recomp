@@ -123,10 +123,11 @@ u32 rsx_fp_program_size(const u8* ucode, u32 max_bytes)
         u32 w2 = rsx_fp_read_word(ucode + off + 8);
         u32 w3 = rsx_fp_read_word(ucode + off + 12);
         off += 16;
-        /* A CONST source pulls an inline 16-byte constant slot. */
-        if (((w1 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST ||
-            ((w2 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST ||
-            ((w3 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST) {
+        /* A CONST source pulls an inline 16-byte constant slot (never on a branch). */
+        if (!(w2 & FP_BRANCH) &&
+            (((w1 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST ||
+             ((w2 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST ||
+             ((w3 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST)) {
             if (off + 16 <= max_bytes) off += 16;
         }
         if (w0 & FP_END) return off;
@@ -136,6 +137,8 @@ u32 rsx_fp_program_size(const u8* ucode, u32 max_bytes)
 
 static int fp_instruction_has_constant(u32 w1, u32 w2, u32 w3)
 {
+    if (w2 & FP_BRANCH)
+        return 0;
     return
         ((w1 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) ==
             FP_REG_TYPE_CONST ||
@@ -822,11 +825,12 @@ static int rsx_fp_decompile_internal(
         }
 
         /* Inline constant: any CONST source pulls the next 16 bytes as a
-         * float4 literal and advances past it. */
+         * float4 literal and advances past it (never on a branch instruction). */
         float k[4] = {0,0,0,0};
         int has_k = 0;
-        if (s0.type == FP_REG_TYPE_CONST || s1.type == FP_REG_TYPE_CONST ||
-            s2.type == FP_REG_TYPE_CONST) {
+        if (!is_branch &&
+            (s0.type == FP_REG_TYPE_CONST || s1.type == FP_REG_TYPE_CONST ||
+             s2.type == FP_REG_TYPE_CONST)) {
             if (off + 16 <= max_bytes) {
                 for (int i = 0; i < 4; i++) {
                     u32 cw = rsx_fp_sanitize_constant_word(

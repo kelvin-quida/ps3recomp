@@ -1058,8 +1058,9 @@ void ppu_gcm_pump(void)
     }
     if (user) {
         u32 cmd = (u32)user;
-        if (s_user_handler_opd && g_ps3_guest_caller)
+        if (s_user_handler_opd && g_ps3_guest_caller) {
             g_ps3_guest_caller(s_user_handler_opd, (uint64_t)cmd, 0, 0, 0, 0, 0, 0, 0);
+        }
     }
     GCM_PUMP_LEAVE();
 }
@@ -1216,6 +1217,7 @@ static struct {
     u32 dst_offset;   /* NV3062 0x030C SET_OFFSET_DESTIN            */
     u32 point;        /* NV308A 0x0304 SET_POINT ((y<<16)|x)        */
     u32 size_out;     /* NV308A 0x0308 SET_SIZE_OUT                 */
+    u32 cur_idx;      /* NV308A running word index for multi-row / non-inc */
 } s_gcm2d;
 
 static struct {
@@ -1650,25 +1652,30 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
         if (method == 0x0304 && s_nv309e.active && s_nv309e.subch == (int)subch) {
             s_nv309e.offset = data; return; }
         switch (method) {
-        case 0x0304: s_gcm2d.point    = data; return;
-        case 0x0308: s_gcm2d.size_out = data; return;
-        case 0x030C: return;                /* SIZE_IN */
+        case 0x0304: s_gcm2d.point    = data; s_gcm2d.cur_idx = 0; return;
+        case 0x0308: s_gcm2d.size_out = data; s_gcm2d.cur_idx = 0; return;
+        case 0x030C: s_gcm2d.cur_idx  = 0;    return; /* SIZE_IN */
         }
         if (method >= 0x0400 && method <= 0x07FC) {
             /* COLOR data word: write into the destination surface. Inline
-             * transfers use format Y32 (4 bytes/px, one row per point.y).
+             * transfers use format Y32 (4 bytes/px). Handle both increasing
+             * and non-increasing methods and wrap across rows via size_out.w.
              * DMA 0xFEED0000 = local memory, 0xFEED0001 = main memory. */
-            u32 idx = (method - 0x0400) >> 2;
-            u32 px  = (s_gcm2d.point & 0xFFFF) + idx;
-            u32 py  = s_gcm2d.point >> 16;
+            u32 idx = s_gcm2d.cur_idx++;
+            u32 w_out = s_gcm2d.size_out & 0xFFFFu;
+            u32 dx = w_out ? (idx % w_out) : idx;
+            u32 dy = w_out ? (idx / w_out) : 0u;
+            u32 px  = (s_gcm2d.point & 0xFFFFu) + dx;
+            u32 py  = (s_gcm2d.point >> 16) + dy;
             u32 dst_pitch = s_gcm2d.pitch >> 16;
             int local = (s_gcm2d.dst_dma != 0xFEED0001u);
             u32 base = cellGcmResolveLocated(local, s_gcm2d.dst_offset);
             { static int _it = 0;
               if (PS3_LOG_FIRST(_it, 6))
-                  printf("[GCM2D] inline write dst=0x%08X (off=0x%X dma=0x%X pt=%u,%u pitch=%u) = 0x%08X\n",
+                  printf("[GCM2D] inline write dst=0x%08X (off=0x%X dma=0x%X pt=%u,%u pitch=%u sz=%ux%u) = 0x%08X\n",
                          base + py * dst_pitch + px * 4, s_gcm2d.dst_offset,
-                         s_gcm2d.dst_dma, px, py, dst_pitch, data); }
+                         s_gcm2d.dst_dma, px, py, dst_pitch,
+                         w_out, s_gcm2d.size_out >> 16, data); }
             const u32 at = s_gcm2d.dst_offset + py * dst_pitch + px * 4;
             if (gcm_rect_tiled(local, at, 4, 1)) {
                 const u8 word[4] = { (u8)(data >> 24), (u8)(data >> 16), (u8)(data >> 8), (u8)data };
@@ -3690,6 +3697,19 @@ s32 cellGcmSetPrepareFlip(void* ctx, u32 bufferId)
     if (!s_display_buffer_set[bufferId])
         return CELL_GCM_ERROR_INVALID_VALUE;
 
+    static int s_pf_only = -1;
+    if (s_pf_only < 0) { const char* e = getenv("GCM_PREPARE_FLIP_ONLY"); s_pf_only = (e && atoi(e)) ? 1 : 0; }
+    if (s_pf_only) {
+        /* Titles that use cellGcmSetPrepareFlip to obtain a flip index and
+         * later call cellGcmSetFlipImmediate(id) once RSX reaches their fence
+         * (e.g. MLB The Show 15/16) must NOT complete the flip or invoke
+         * s_flip_handler_opd here -- doing so frees the frame's dynamic
+         * Edge Geometry buffers while RSX is still draining that frame. */
+        static int s_pf_log = 0;
+        if (s_pf_log < 8) { s_pf_log++; printf("[cellGcmSys] SetPrepareFlip(bufferId=%u) [prepare-only]\n", bufferId); }
+        return (s32)bufferId;
+    }
+
     printf("[cellGcmSys] SetPrepareFlip(bufferId=%u)\n", bufferId);
 
     gcm_set_current_display_buffer(bufferId);
@@ -4726,6 +4746,16 @@ u32 cellGcmGetDefaultSegmentWordSize(void)
 /* Immediate flip — perform flip right now */
 s32 cellGcmSetFlipImmediate(u32 bufferId)
 {
+    /* If DisplayFlip timed out while render_frame() was still presenting this
+     * exact bufferId and retried SetFlipImmediate, do NOT re-queue a duplicate
+     * empty present or bump s_flip_req_seq (which would suppress FlipCB). */
+    { static int s_pf_dedup = -1;
+      if (s_pf_dedup < 0) { const char* e = getenv("GCM_PREPARE_FLIP_ONLY"); s_pf_dedup = (e && atoi(e)) ? 1 : 0; }
+      if (s_pf_dedup && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING &&
+          bufferId == s_current_display_buffer_id) {
+          gcm_walker_wake();
+          return CELL_OK;
+      } }
     static int s_log_n = 0;
     if (s_log_n < 16 || (s_log_n % 5000) == 0)
         printf("[cellGcmSys] SetFlipImmediate(bufferId=%u)%s\n", bufferId,

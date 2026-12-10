@@ -411,6 +411,15 @@ static int audio_backend_room(void)
 }
 
 /* Block until the device has consumed some of its buffer. */
+static u32 audio_backend_queued_samples(void)
+{
+    if (!s_wasapi_client) return 0;
+    UINT32 padding = 0;
+    if (FAILED(s_wasapi_client->lpVtbl->GetCurrentPadding(s_wasapi_client, &padding)))
+        return 0;
+    return (u32)padding;
+}
+
 static void audio_backend_wait(void)
 {
     if (s_wasapi_event) WaitForSingleObject(s_wasapi_event, 10);
@@ -615,34 +624,43 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
       if (set_mm && !set_mm(L"Pro Audio", &task))
           fprintf(stderr, "[cellAudio] MMCSS Pro Audio unavailable (%lu)%c", (unsigned long)GetLastError(), 10); }
 
-    /* Pace to the device clock. The PS3 consumes one block every 5.33 ms;
-     * the old Sleep(2)/Sleep(5) loop keyed on a queue depth the 1056-frame
-     * WASAPI buffer can never reach, so it mixed ~225 blocks/s and the device
-     * dropped the surplus: 20% of the audio thrown away, and a guest mixer
-     * (GH3's FMOD) that could not keep ahead of the read index played gaps.
-     * With no device, pace on the performance counter instead. */
-    LARGE_INTEGER qf, q0; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
+    /* Pace 1 block per 5.333 ms on QueryPerformanceCounter via audio_pace.h,
+     * using the WASAPI buffer queue only as a drift guard. Pacing on WASAPI
+     * room alone caused bursts of 2-4 blocks per 10 ms device wakeup, leaving
+     * empty holes in guest ports that produce 1 block per period. */
+    LARGE_INTEGER qf, qnow;
+    QueryPerformanceFrequency(&qf);
+    QueryPerformanceCounter(&qnow);
+    const uint64_t ns_per_sec = 1000000000ULL;
+    uint64_t now_ns = (uint64_t)qnow.QuadPart * (ns_per_sec / 1000ULL) / ((uint64_t)qf.QuadPart / 1000ULL);
+    audio_pace_state pacer;
+    audio_pace_init(&pacer, now_ns);
     unsigned long long blocks = 0;
     while (s_mix_thread_running) {
+        QueryPerformanceCounter(&qnow);
+        now_ns = (uint64_t)((double)qnow.QuadPart * (double)ns_per_sec / (double)qf.QuadPart);
         const int room = audio_backend_room();
-        if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { audio_backend_wait(); continue; }
+        const int has_device = (room >= 0);
+        const u32 queued_blocks = has_device
+            ? audio_backend_queued_samples() / CELL_AUDIO_BLOCK_SAMPLES : 0;
+        const audio_pace_decision dec = audio_pace_decide(&pacer, now_ns, queued_blocks, has_device != 0);
+        if (dec.action == AUDIO_PACE_ACTION_SLEEP) {
+            DWORD ms = (DWORD)(dec.sleep_ns / 1000000ULL);
+            Sleep(ms > 0 ? ms : 1);
+            continue;
+        }
+        if (dec.action == AUDIO_PACE_ACTION_SKIP) {
+            Sleep(1);
+            continue;
+        }
+        if (has_device && room < CELL_AUDIO_BLOCK_SAMPLES) {
+            audio_backend_wait();
+            continue;
+        }
 #if AUDIO_BACKEND_WASAPI
-        /* Device queue under half a block: it is about to play silence (an
-         * audible click/stutter). AUDIO_RATE reports how often. */
-        if (room >= 0 && blocks > 64 &&
+        if (has_device && blocks > 64 &&
             (UINT32)room + CELL_AUDIO_BLOCK_SAMPLES / 2 >= s_wasapi_buf_frames) g_audio_underruns++;
 #endif
-        if (room < 0) {
-            LARGE_INTEGER now; QueryPerformanceCounter(&now);
-            const long long due = q0.QuadPart +
-                (long long)(blocks * CELL_AUDIO_BLOCK_SAMPLES * qf.QuadPart / CELL_AUDIO_SAMPLE_RATE);
-            if (now.QuadPart < due) { Sleep(1); continue; }
-            /* More than 50 ms behind (device just went away, a debugger
-             * stop): drop the backlog instead of mixing it in a burst. */
-            if (now.QuadPart - due > qf.QuadPart / 20)
-                q0.QuadPart = now.QuadPart -
-                    (long long)(blocks * CELL_AUDIO_BLOCK_SAMPLES * qf.QuadPart / CELL_AUDIO_SAMPLE_RATE);
-        }
         blocks++;
         /* Mix and submit one block */
         audio_mix_one_block();

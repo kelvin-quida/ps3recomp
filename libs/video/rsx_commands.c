@@ -358,6 +358,18 @@ static int process_vertex_attrib_method(rsx_state* state, u32 method, u32 data)
     return -1;
 }
 
+/* Immediate-mode vertex buffer for NV4097_SET_BEGIN_END + SET_VERTEX_DATA* */
+static float s_imm_verts[1024][16][4];
+static u32   s_imm_count = 0;
+
+static inline void rsx_imm_emit(const rsx_state* state)
+{
+    if (state->in_begin_end && s_imm_count < 1024u) {
+        memcpy(s_imm_verts[s_imm_count], state->vertex_data4f, sizeof(s_imm_verts[0]));
+        s_imm_count++;
+    }
+}
+
 /* ---------------------------------------------------------------------------
  * Main method dispatch
  * -----------------------------------------------------------------------*/
@@ -833,6 +845,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         u32 lane = ((method - 0x1C00u) >> 2) & 3;   /* x/y/z/w   */
         float f; memcpy(&f, &data, 4);
         state->vertex_data4f[idx][lane] = f;
+        if (idx == 0 && lane == 3) rsx_imm_emit(state);
         { static int _d = -1; if (_d < 0) _d = getenv("VDATA_DBG") ? 1 : 0;
           static int _n = 0;
           if (_d && _n < 400) { _n++;
@@ -864,6 +877,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
             state->primitive_type = data;
             state->in_begin_end = 1;
             state->begin_epoch++;
+            s_imm_count = 0;
 
             /* Flush dirty state to backend before drawing */
             if (s_backend) {
@@ -906,6 +920,11 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
                 state->texture_dirty = 0;
             }
         } else {
+            if (s_imm_count > 0 && s_backend && s_backend->draw_immediate) {
+                s_backend->draw_immediate(s_backend->userdata, state->primitive_type,
+                                          (const float (*)[16][4])s_imm_verts, s_imm_count);
+            }
+            s_imm_count = 0;
             state->in_begin_end = 0;
         }
         return 0;
@@ -947,6 +966,114 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         state->shader_dirty = 1;
         return 0;
     }
+
+    if (method == NV4097_SET_SHADER_WINDOW) {
+        state->shader_window = data;
+        return 0;
+    }
+
+    if (method == NV4097_SET_SHADER_PACKER) {
+        if (state->shader_packer != data) {
+            static int _sp_e = -1, _sp_n = 0;
+            if (_sp_e < 0) _sp_e = getenv("RSX_UNK_DBG") ? 1 : 0;
+            if (_sp_e && PS3_LOG_FIRST(_sp_n, 16))
+                fprintf(stderr, "[RSX] SET_SHADER_PACKER = 0x%08X (surf0=0x%X fp=0x%X)\n",
+                        data, state->surface_color_offset[0], state->shader_program);
+        }
+        state->shader_packer = data;
+        state->shader_dirty = 1;
+        return 0;
+    }
+    if (method == NV4097_SET_CLIP_MIN) {
+        memcpy(&state->clip_min, &data, 4);
+        return 0;
+    }
+    if (method == NV4097_SET_CLIP_MAX) {
+        memcpy(&state->clip_max, &data, 4);
+        return 0;
+    }
+
+    /* Constant vertex attributes (non-4F forms: 1F, 2F, 3F, 2S, 4UB, 4S, SCALED4S) */
+    if (method >= 0x1E40 && method < 0x1E80) { /* DATA1F */
+        u32 attr = (method - 0x1E40) >> 2;
+        float f; memcpy(&f, &data, 4);
+        state->vertex_data4f[attr][0] = f; state->vertex_data4f[attr][1] = 0.0f;
+        state->vertex_data4f[attr][2] = 0.0f; state->vertex_data4f[attr][3] = 1.0f;
+        if (attr == 0) rsx_imm_emit(state);
+        return 0;
+    }
+    if (method >= 0x1880 && method < 0x1900) { /* DATA2F */
+        u32 attr = (method - 0x1880) >> 3, word = ((method - 0x1880) >> 2) & 1;
+        float f; memcpy(&f, &data, 4);
+        state->vertex_data4f[attr][word] = f;
+        if (word == 0) { state->vertex_data4f[attr][2] = 0.0f; state->vertex_data4f[attr][3] = 1.0f; }
+        if (attr == 0 && word == 1) rsx_imm_emit(state);
+        return 0;
+    }
+    if (method >= 0x1500 && method < 0x1600) { /* DATA3F */
+        u32 attr = (method - 0x1500) >> 4, word = ((method - 0x1500) >> 2) & 3;
+        float f; memcpy(&f, &data, 4);
+        if (word < 3) state->vertex_data4f[attr][word] = f;
+        if (word == 0) state->vertex_data4f[attr][3] = 1.0f;
+        if (attr == 0 && word == 2) rsx_imm_emit(state);
+        return 0;
+    }
+    if (method >= 0x1900 && method < 0x1940) { /* DATA2S */
+        u32 attr = (method - 0x1900) >> 2;
+        state->vertex_data4f[attr][0] = (float)(s16)(data & 0xFFFF);
+        state->vertex_data4f[attr][1] = (float)(s16)(data >> 16);
+        state->vertex_data4f[attr][2] = 0.0f; state->vertex_data4f[attr][3] = 1.0f;
+        if (attr == 0) rsx_imm_emit(state);
+        return 0;
+    }
+    if (method >= 0x1940 && method < 0x1980) { /* DATA4UB */
+        u32 attr = (method - 0x1940) >> 2;
+        for (u32 c = 0; c < 4; c++)
+            state->vertex_data4f[attr][c] = (float)((data >> (8 * c)) & 0xFF) / 255.0f;
+        if (attr == 0) rsx_imm_emit(state);
+        return 0;
+    }
+    if ((method >= 0x1980 && method < 0x1A00) || (method >= 0x0A80 && method < 0x0B00)) { /* DATA4S / SCALED4S */
+        u32 base = (method >= 0x1980) ? 0x1980u : 0x0A80u;
+        float k = (method >= 0x1980) ? 1.0f : (1.0f / 32767.0f);
+        u32 attr = (method - base) >> 3, word = ((method - base) >> 2) & 1;
+        state->vertex_data4f[attr][word * 2 + 0] = (float)(s16)(data & 0xFFFF) * k;
+        state->vertex_data4f[attr][word * 2 + 1] = (float)(s16)(data >> 16) * k;
+        if (attr == 0 && word == 1) rsx_imm_emit(state);
+        return 0;
+    }
+
+    if (method == NV4097_SET_VERTEX_DATA_BASE_OFFSET) {
+        state->vertex_data_base_offset = data;
+        state->vertex_dirty = 1;
+        { static int _e = -1, _n = 0; if (_e < 0) _e = getenv("RSX_UNK_DBG") ? 1 : 0;
+          if (_e && data && PS3_LOG_FIRST(_n, 16))
+              fprintf(stderr, "[RSX] SET_VERTEX_DATA_BASE_OFFSET = 0x%08X\n", data); }
+        return 0;
+    }
+    if (method == NV4097_SET_VERTEX_DATA_BASE_INDEX) {
+        state->vertex_data_base_index = data;
+        state->vertex_dirty = 1;
+        { static int _e = -1, _n = 0; if (_e < 0) _e = getenv("RSX_UNK_DBG") ? 1 : 0;
+          if (_e && data && PS3_LOG_FIRST(_n, 16))
+              fprintf(stderr, "[RSX] SET_VERTEX_DATA_BASE_INDEX = %u (0x%X)\n", data, data); }
+        return 0;
+    }
+    if (method == NV4097_SET_RESTART_INDEX_ENABLE) {
+        state->restart_index_enable = (data != 0);
+        { static int _e = -1, _n = 0; if (_e < 0) _e = getenv("RSX_UNK_DBG") ? 1 : 0;
+          if (_e && data && PS3_LOG_FIRST(_n, 8))
+              fprintf(stderr, "[RSX] SET_RESTART_INDEX_ENABLE = %u\n", data); }
+        return 0;
+    }
+    if (method == NV4097_SET_RESTART_INDEX) {
+        state->restart_index = data;
+        { static int _e = -1, _n = 0; if (_e < 0) _e = getenv("RSX_UNK_DBG") ? 1 : 0;
+          if (_e && PS3_LOG_FIRST(_n, 8))
+              fprintf(stderr, "[RSX] SET_RESTART_INDEX = 0x%08X\n", data); }
+        return 0;
+    }
+
     if (method == NV4097_SET_INDEX_ARRAY_ADDRESS) {
         state->index_array_offset = data;
         return 0;
@@ -992,7 +1119,14 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
      * The draw engine handles the actual present; suppress the unknown log. */
     if (method == 0xE920 || method == 0xE924) return 0;
 
-    /* Unrecognized method -- log in debug builds */
+    /* Unrecognized method -- log in debug builds or when RSX_UNK_DBG=1 */
+    { static int _ud = -1; if (_ud < 0) _ud = getenv("RSX_UNK_DBG") ? 1 : 0;
+      if (_ud) {
+          static u32 _seen[256]; static int _ns = 0;
+          int _f = 0; for (int _i = 0; _i < _ns; _i++) if (_seen[_i] == method) { _f = 1; break; }
+          if (!_f && _ns < 256) { _seen[_ns++] = method;
+              fprintf(stderr, "[RSX-UNK] method=0x%04X data=0x%08X\n", method, data); }
+      } }
 #ifndef NDEBUG
     static int s_unknown_count = 0;
     if (s_unknown_count < 50) {

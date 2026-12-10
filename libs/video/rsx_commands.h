@@ -107,8 +107,12 @@ extern "C" {
 #define NV4097_DRAW_INDEX_ARRAY                0x00001824
 
 /* Vertex attributes */
+#define NV4097_SET_VERTEX_DATA_BASE_OFFSET      0x00001738
+#define NV4097_SET_VERTEX_DATA_BASE_INDEX       0x0000173C
 #define NV4097_SET_VERTEX_DATA_ARRAY_FORMAT     0x00001740
 #define NV4097_SET_VERTEX_DATA_ARRAY_OFFSET     0x00001680
+#define NV4097_SET_RESTART_INDEX_ENABLE         0x00001DAC
+#define NV4097_SET_RESTART_INDEX                0x00001DB0
 
 /* Texture */
 #define NV4097_SET_TEXTURE_OFFSET               0x00001A00
@@ -141,6 +145,8 @@ extern "C" {
 /* Shader programs */
 #define NV4097_SET_SHADER_PROGRAM               0x000008E4
 #define NV4097_SET_SHADER_CONTROL               0x00001D60
+#define NV4097_SET_SHADER_WINDOW                0x00001D88
+#define NV4097_SET_SHADER_PACKER                0x00001FEC
 /* shader_control bit: fragment colour exports come from r0/r2/r3/r4 (32-bit)
  * instead of h0/h4/h6/h8 (half). */
 #define CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS 0x00000040
@@ -335,6 +341,10 @@ typedef struct rsx_state {
      * (index = vertex % freq, repeats a mesh), clear = DIVIDE (index =
      * vertex / freq, advances once per instance). Instancing needs both. */
     u32 frequency_divider_op;
+    u32 vertex_data_base_offset;
+    u32 vertex_data_base_index;
+    int restart_index_enable;
+    u32 restart_index;
 
     /* Current draw state */
     u32 primitive_type;
@@ -358,6 +368,8 @@ typedef struct rsx_state {
     float viewport_scale[4];
     u32 shader_program;       /* fragment program address (offset | location in bits [0:1]) */
     u32 shader_control;       /* SET_SHADER_CONTROL (0x40 = 32-bit colour exports) */
+    u32 shader_window;        /* SET_SHADER_WINDOW (0x1D88: WPOS height/origin/centers) */
+    u32 shader_packer;        /* SET_SHADER_PACKER (0x1FEC: integer FB sRGB output) */
     u32 fragment_program_addr;
     u32 vertex_attrib_output_mask;
     u32 vertex_attrib_input_mask;      /* 0x1FF0 */
@@ -454,6 +466,7 @@ typedef struct rsx_backend {
     /* Draw */
     void (*draw_arrays)(void* userdata, u32 primitive, u32 first, u32 count);
     void (*draw_indexed)(void* userdata, u32 primitive, u32 index_offset, u32 count);
+    void (*draw_immediate)(void* userdata, u32 primitive, const float (*verts)[16][4], u32 count);
 
     /* Texture */
     void (*bind_texture)(void* userdata, u32 unit, const rsx_texture_state* tex);

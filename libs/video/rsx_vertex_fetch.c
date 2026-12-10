@@ -16,14 +16,32 @@ float rsx_rd_bef(const u8* p)
     float f; memcpy(&f, &w, 4); return f;
 }
 
+static float s_vf_s1[65536];
+static float s_vf_sf[65536];
+static float s_vf_ub[256];
+static int   s_vf_ready = 0;
+
+static void vf_init_luts(void)
+{
+    if (s_vf_ready) return;
+    for (u32 raw_le = 0; raw_le < 65536u; raw_le++) {
+        u16 be = (u16)(((raw_le & 0xFFu) << 8) | (raw_le >> 8));
+        s_vf_s1[raw_le] = (float)(s16)be / 32767.0f;
+        u32 sgn = (be >> 15) & 1u, exp = (be >> 10) & 0x1Fu, man = be & 0x3FFu, f;
+        if (exp == 0)       f = sgn << 31;
+        else if (exp == 31) f = (sgn << 31) | 0x7F800000u | (man << 13);
+        else                f = (sgn << 31) | ((exp - 15u + 127u) << 23) | (man << 13);
+        memcpy(&s_vf_sf[raw_le], &f, 4);
+    }
+    for (u32 b = 0; b < 256u; b++) s_vf_ub[b] = (float)b / 255.0f;
+    s_vf_ready = 1;
+}
+
 float rsx_rd_half_be(const u8* p)
 {
-    u16 h = (u16)((p[0] << 8) | p[1]);
-    u32 sgn = (h >> 15) & 1u, exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu, f;
-    if (exp == 0)        f = sgn << 31;
-    else if (exp == 31)  f = (sgn << 31) | 0x7F800000u | (man << 13);
-    else                 f = (sgn << 31) | ((exp - 15u + 127u) << 23) | (man << 13);
-    float o; memcpy(&o, &f, 4); return o;
+    if (!s_vf_ready) vf_init_luts();
+    u16 raw_le; memcpy(&raw_le, p, 2);
+    return s_vf_sf[raw_le];
 }
 
 void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
@@ -71,26 +89,30 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
      * 0x11104480, which is empty -- so every INDEXED mesh fetched zeros and
      * collapsed to the origin, while non-indexed geometry whose arrays lie
      * outside the shadowed pages drew fine. */
-    u32 off = (a->offset & 0x7FFFFFFFu) + ei * a->stride;
+    u32 off = (a->offset & 0x7FFFFFFFu) + st->vertex_data_base_offset + ei * a->stride;
     const u8* p = vm_base + ((a->offset & 0x80000000u)
         ? cellGcmResolveLocated(0, off)   /* MAIN:  IO offset table          */
         : cellGcmResolveLocated(1, off)); /* LOCAL: VRAM, never the IO table */
 
+    if (!s_vf_ready) vf_init_luts();
     u32 n = a->size ? a->size : 4; if (n > 4) n = 4;
     switch (a->type) {
     case 2: /* CELL_GCM_VERTEX_F: float32 BE */
         for (u32 k = 0; k < n; k++) out[k] = rsx_rd_bef(p + k * 4);
         break;
     case 3: /* SF: half float BE */
-        for (u32 k = 0; k < n; k++) out[k] = rsx_rd_half_be(p + k * 2);
+        for (u32 k = 0; k < n; k++) {
+            u16 raw_le; memcpy(&raw_le, p + k * 2, 2);
+            out[k] = s_vf_sf[raw_le];
+        }
         break;
     case 4: /* UB: u8 normalized [0,1] */
-        for (u32 k = 0; k < n; k++) out[k] = p[k] / 255.0f;
+        for (u32 k = 0; k < n; k++) out[k] = s_vf_ub[p[k]];
         break;
     case 1: /* S1: s16 normalized [-1,1] */
         for (u32 k = 0; k < n; k++) {
-            s16 s = (s16)((p[k*2] << 8) | p[k*2+1]);
-            out[k] = (float)s / 32767.0f;
+            u16 raw_le; memcpy(&raw_le, p + k * 2, 2);
+            out[k] = s_vf_s1[raw_le];
         }
         break;
     case 5: /* S32K: s16 integer */
