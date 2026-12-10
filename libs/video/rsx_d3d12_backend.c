@@ -228,6 +228,7 @@ typedef struct {
     u32 pitch;
     u32 csum;           /* sparse checksum of the source bytes last uploaded */
     int cube;           /* resource is a 6-face cube, sampled as TextureCube */
+    u32 nmips;          /* mip levels in the resource (guest chain uploaded) */
     u32 key;            /* the ORIGINAL bound offset -- the cache lookup key.
                          * off is the RESOLVED source after TEX_OFF_BIAS/TEX_REMAP
                          * shift it, so keying on off never matches the raw offset
@@ -2264,10 +2265,20 @@ static void rsx_sampler_desc(const u32 k[4], D3D12_SAMPLER_DESC* s)
     const int mip_lin = minf == 5 || minf == 6 || minf == 7;
     const int mag_lin = magf == 2 || magf == 4;
     static const u8 aniso[8] = { 1, 2, 4, 6, 8, 10, 12, 16 };
+    /* NEAREST/LINEAR (1, 2) sample level 0 only; 3..7 walk the mip chain. */
+    const int mip_present = minf >= 3;
+    /* PS3RECOMP_ANISO=<n>: minimum anisotropy for trilinear-filtered units
+     * (default 8; 0/1 = only what the guest asks for). Grass and stands are
+     * seen at grazing angles, where plain trilinear turns to mush. */
+    static int force_aniso = -1;
+    if (force_aniso < 0) { const char* e = getenv("PS3RECOMP_ANISO"); force_aniso = e ? atoi(e) : 8;
+                           if (force_aniso > 16) force_aniso = 16; }
+    u32 want_aniso = aniso[(ctrl0 >> 4) & 7u];
+    if (mip_present && min_lin && mag_lin && (u32)force_aniso > want_aniso) want_aniso = (u32)force_aniso;
     memset(s, 0, sizeof *s);
-    if (aniso[(ctrl0 >> 4) & 7u] > 1 && min_lin && mag_lin) {
+    if (want_aniso > 1 && min_lin && mag_lin) {
         s->Filter = D3D12_FILTER_ANISOTROPIC;
-        s->MaxAnisotropy = aniso[(ctrl0 >> 4) & 7u];
+        s->MaxAnisotropy = want_aniso;
     } else {
         s->Filter = (D3D12_FILTER)((min_lin << 4) | (mag_lin << 2) | mip_lin);
         s->MaxAnisotropy = 1;
@@ -2284,7 +2295,7 @@ static void rsx_sampler_desc(const u32 k[4], D3D12_SAMPLER_DESC* s)
     s->BorderColor[2] = (float)(border & 0xFFu) / 255.0f;
     s->BorderColor[3] = (float)(border >> 24) / 255.0f;
     s->MinLOD = 0.0f;
-    s->MaxLOD = D3D12_FLOAT32_MAX;
+    s->MaxLOD = mip_present ? D3D12_FLOAT32_MAX : 0.0f;
 }
 
 static void vp_sampler_write(u32 i, const D3D12_SAMPLER_DESC* s)
@@ -3145,6 +3156,27 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
      * never Morton-swizzled on RSX). Row of blocks = (w/4)*blocksize. */
     u32 blkrow  = dxt ? tl.row_bytes : 0;
     u32 blkrows = dxt ? tl.rows      : 0;
+    /* Guest mip chain. Uploading level 0 alone left every minified texture
+     * (grass, crowd, stands) sampled from full resolution with no filtering
+     * down the pyramid -- the heavy shimmering "grain" across the field.
+     * 2D only (cubes keep their single level); a LINEAR texture with an
+     * explicit row pitch is skipped, its lower levels' stride is ambiguous.
+     * PS3RECOMP_TEX_MIPS=0 restores the old single-level upload. */
+    rsx_tex_level mlv[RSX_MAX_TEXTURE_LEVELS];
+    u32 nmips = 1;
+    { static int mip_on = -1;
+      if (mip_on < 0) { const char* e = getenv("PS3RECOMP_TEX_MIPS"); mip_on = e ? atoi(e) : 1; }
+      if (mip_on && !cube && mips > 1) {
+          rsx_tex_layout tl_np;
+          rsx_texture_layout(fmt, w, h, &tl_np);
+          int lin_pitched = !tl.swizzled && !tl.compressed && tl.row_bytes != tl_np.row_bytes;
+          /* BC level 0 must be whole 4x4 blocks for a mipped D3D12 resource. */
+          int bc_bad = tl.compressed && ((w & 3u) || (h & 3u));
+          if (!lin_pitched && !bc_bad) {
+              nmips = rsx_texture_mip_chain(fmt, w, h, mips, pitch_arg, mlv);
+              if (nmips < 1) nmips = 1;
+          }
+      } }
     const u32 key_off = off;         /* lookup key: the offset as bound */
     /* Sparse checksum of a texture's source bytes -- enough to notice an
      * animated surface changing, cheap enough to run on every bind. */
@@ -3159,7 +3191,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
         if (hi >= 0 && hi < VP_TEX_SLOTS) {
             VPTexSlot* c = &s_d3d.vp_tex[hi];
             if (c->res && c->key == key_off && c->w == w && c->h == h && c->fmt == fmt
-                && c->cube == cube && c->pitch == pitch_arg) {
+                && c->cube == cube && c->pitch == pitch_arg && c->nmips == nmips) {
                 c->last_frame = s_d3d.frame_count;
                 if (c->used) return hi;
                 { static int nocache = -1;
@@ -3178,7 +3210,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     for (int i = 0; i < VP_TEX_SLOTS; i++) {
         VPTexSlot* c = &s_d3d.vp_tex[i];
         if (c->res && c->key == key_off && c->w == w && c->h == h && c->fmt == fmt
-            && c->cube == cube && c->pitch == pitch_arg) {
+            && c->cube == cube && c->pitch == pitch_arg && c->nmips == nmips) {
             s_tex_hint[tex_hk] = i + 1;
             c->last_frame = s_d3d.frame_count;
             if (c->used) return i;                /* already bound this frame */
@@ -3310,28 +3342,39 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     s_tex_hint[tex_hk] = slot + 1;
     VPTexSlot* t = &s_d3d.vp_tex[slot];
     t->last_frame = s_d3d.frame_count;
-    t->pitch = pitch_arg;
     /* The upload buffer's rows hold the DECODED image, so they are sized from
      * dst_row_bytes -- w * bpp is the source row, which is narrower for any
      * format rsx_texture_decode unpacks. */
     u32 pitch = (tl.dst_row_bytes + 255) & ~255u;
     int fresh = 0;
+    /* Upload-buffer placement of levels 1..n-1 (level 0 sits at offset 0). */
+    u64 mip_up_off[RSX_MAX_TEXTURE_LEVELS] = {0};
+    u32 mip_up_pitch[RSX_MAX_TEXTURE_LEVELS] = {0};
+    u64 mip_total = (u64)pitch * (dxt ? blkrows : h);
+    for (u32 l = 1; l < nmips; l++) {
+        mip_total = (mip_total + 511u) & ~(u64)511u;   /* placement alignment */
+        mip_up_off[l]   = mip_total;
+        mip_up_pitch[l] = (mlv[l].tl.dst_row_bytes + 255u) & ~255u;
+        mip_total += (u64)mip_up_pitch[l] * mlv[l].tl.rows;
+    }
 
     /* Also recreate when the CUBE-ness changes: a slot holding a 2D texture of
      * the same dimensions would otherwise be reused with 1 array slice while the
      * cube path copies 6 subresources and writes a 6x upload buffer -- which
      * crashes. */
-    if (t->res && (t->w != w || t->h != h || t->fmt != fmt || t->cube != cube || t->pitch != pitch_arg)) {
+    if (t->res && (t->w != w || t->h != h || t->fmt != fmt || t->cube != cube || t->pitch != pitch_arg
+                   || t->nmips != nmips)) {
         d3d12_defer_release(t->res); t->res = NULL;
         if (t->up) { d3d12_defer_release(t->up); t->up = NULL; }
     }
+    t->pitch = pitch_arg;
     if (!t->res) {
         D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC td = {0};
         td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         td.Width = w; td.Height = h;
         td.DepthOrArraySize = cube ? 6 : 1;   /* cube = 6 array slices */
-        td.MipLevels = 1;
+        td.MipLevels = (UINT16)nmips;
         td.Format = dxfmt; td.SampleDesc.Count = 1;
         td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
@@ -3343,7 +3386,8 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     }
     /* Stage the decoded image in the ring, or in the slot's own upload
      * buffer when the ring is full or could not be made. */
-    const u64 up_bytes = (u64)pitch * (dxt ? blkrows : h) * (cube ? 6 : 1);
+    const u64 up_bytes = nmips > 1 ? mip_total
+                                   : (u64)pitch * (dxt ? blkrows : h) * (cube ? 6 : 1);
     const u32 fi = s_d3d.frame_index;
     if (!s_d3d.tex_ring) {
         D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -3709,6 +3753,11 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
       } }
     }   /* end per-face conversion */
     off = _off0; mapped = _map0;
+    /* The rest of the guest mip chain, packed after level 0. */
+    for (u32 l = 1; l < nmips; l++)
+        rsx_texture_decode(_map0 + mip_up_off[l], mip_up_pitch[l],
+                           vm_base + _off0 + mlv[l].offset, mlv[l].w, mlv[l].h,
+                           &mlv[l].tl, rsx_texture_argb_is_rgba());
     if (up_res != s_d3d.tex_ring) t->up->lpVtbl->Unmap(t->up, 0, NULL);
 
     if (!fresh) {   /* reused resource: PSR -> COPY_DEST first */
@@ -3733,6 +3782,16 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
         src.PlacedFootprint.Offset  = up_base + (u64)_f * pitch * _face_rows;
         s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
     }
+    for (u32 l = 1; l < nmips; l++) {
+        u32 fw = mlv[l].w, fh = mlv[l].h;
+        if (dxt) { fw = (fw + 3u) & ~3u; fh = (fh + 3u) & ~3u; }   /* whole blocks */
+        dst.SubresourceIndex = l;
+        src.PlacedFootprint.Footprint.Width    = fw;
+        src.PlacedFootprint.Footprint.Height   = fh;
+        src.PlacedFootprint.Footprint.RowPitch = mip_up_pitch[l];
+        src.PlacedFootprint.Offset             = up_base + mip_up_off[l];
+        s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
+    }
     {
         D3D12_RESOURCE_BARRIER b = {0};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -3744,7 +3803,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     }
 
     t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
-    t->cube = cube; t->used = 1;
+    t->cube = cube; t->used = 1; t->nmips = nmips;
     { u32 nb = dxt ? (blkrow * blkrows) : (w * h * bpp);
       t->csum = TEX_CSUM(vm_base + off, nb); }
     #undef TEX_CSUM
@@ -4243,10 +4302,10 @@ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
     sv.Format = fmt;
     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     sv.Shader4ComponentMapping = mapping;
-    sv.Texture2D.MipLevels = 1;
+    sv.Texture2D.MipLevels = (UINT)-1;   /* every level the resource has */
     if (cube) {   /* must match the TextureCube declaration in the HLSL */
         sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
-        sv.TextureCube.MipLevels = 1;
+        sv.TextureCube.MipLevels = (UINT)-1;
         sv.TextureCube.MostDetailedMip = 0;
         sv.TextureCube.ResourceMinLODClamp = 0.0f;
     }
