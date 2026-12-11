@@ -426,6 +426,11 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
         # the runtime's existing ISA requirement so their fast path agrees.
         target_compile_options(ps3recomp_runtime PUBLIC -msse4.1)
     endif()
+    check_c_compiler_flag(-mavx2 PS3RECOMP_HAS_MAVX2)
+    if(PS3RECOMP_HAS_MAVX2 AND WIN32)
+        set_source_files_properties(libs/video/rsx_d3d12_backend.c PROPERTIES
+            COMPILE_OPTIONS "-mavx2;-mfma")
+    endif()
 elseif(MSVC)
     # Real cl.exe -- clang-cl reports its id as Clang and is handled above.
     #

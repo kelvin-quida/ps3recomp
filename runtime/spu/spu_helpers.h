@@ -1032,6 +1032,68 @@ SPU__NV_INLINE u128 spu_fm(u128 a, u128 b) { return spu__nv_rz() ? spu__rz_fm(a,
 SPU__NV_INLINE u128 spu_fma(u128 a, u128 b, u128 c)  { return SPU__NV_FMA(a, b, c, 0, 0); }            /* a*b + c */
 SPU__NV_INLINE u128 spu_fms(u128 a, u128 b, u128 c)  { return SPU__NV_FMA(a, b, c, 0, 0x80000000u); }  /* a*b - c */
 SPU__NV_INLINE u128 spu_fnms(u128 a, u128 b, u128 c) { return SPU__NV_FMA(a, b, c, 0x80000000u, 0); }  /* c - a*b */
+#elif defined(SPU_FAST_FP) && defined(__AVX2__) && !defined(SPU_SCALAR_HELPERS)
+/* Branchless AVX2 round-toward-zero fast path for Cell SPU single-precision
+ * floats (opt-in via -DSPU_FAST_FP): widens 4x f32 -> f64x4, executes native
+ * f64x4 add/sub/mul/fma, truncates the low 29 mantissa bits (exact SPU
+ * round-toward-zero so Edge Geometry normal/SH packing never rounds 511.99f
+ * up to 512 / sign-wrap!), flushes denormals to +0, and clamps overflow. */
+#include <immintrin.h>
+static inline __attribute__((always_inline)) __m256d spu__ff_ld(u128 a) {
+    const __m128i vi = _mm_loadu_si128((const __m128i*)a._u32);
+    const __m128i exp_mask = _mm_set1_epi32(0x7F800000);
+    const __m128i exp = _mm_and_si128(vi, exp_mask);
+    const __m128i nz = _mm_cmpgt_epi32(exp, _mm_setzero_si128());
+    const __m128i is_ext = _mm_cmpeq_epi32(exp, exp_mask);
+    const __m128i sgn = _mm_and_si128(vi, _mm_set1_epi32((int)0x80000000u));
+    const __m128i fmax = _mm_or_si128(sgn, _mm_set1_epi32(0x7F7FFFFF));
+    const __m128i clean = _mm_blendv_epi8(_mm_and_si128(vi, nz), fmax, is_ext);
+    return _mm256_cvtps_pd(_mm_castsi128_ps(clean));
+}
+static inline __attribute__((always_inline)) u128 spu__ff_st(__m256d d) {
+    const __m256i u = _mm256_castpd_si256(d);
+    const __m256d t = _mm256_castsi256_pd(_mm256_and_si256(u, _mm256_set1_epi64x(~0x1FFFFFFFLL)));
+    const __m128i vi = _mm_castps_si128(_mm256_cvtpd_ps(t));
+    const __m128i exp_mask = _mm_set1_epi32(0x7F800000);
+    const __m128i exp = _mm_and_si128(vi, exp_mask);
+    /* Flush denormals and -0.0 to +0.0; clamp overflow (exp == 0xFF) to +/-FLT_MAX. */
+    const __m128i nz = _mm_cmpgt_epi32(exp, _mm_setzero_si128());
+    const __m128i is_inf = _mm_cmpeq_epi32(exp, exp_mask);
+    const __m128i sgn = _mm_and_si128(vi, _mm_set1_epi32((int)0x80000000u));
+    const __m128i fmax = _mm_or_si128(sgn, _mm_set1_epi32(0x7F7FFFFF));
+    const __m128i clean = _mm_blendv_epi8(_mm_and_si128(vi, nz), fmax, is_inf);
+    u128 r; _mm_storeu_si128((__m128i*)r._u32, clean); return r;
+}
+static inline __attribute__((always_inline)) u128 spu_fa(u128 a, u128 b) {
+    return spu__ff_st(_mm256_add_pd(spu__ff_ld(a), spu__ff_ld(b)));
+}
+static inline __attribute__((always_inline)) u128 spu_fs(u128 a, u128 b) {
+    return spu__ff_st(_mm256_sub_pd(spu__ff_ld(a), spu__ff_ld(b)));
+}
+static inline __attribute__((always_inline)) u128 spu_fm(u128 a, u128 b) {
+    return spu__ff_st(_mm256_mul_pd(spu__ff_ld(a), spu__ff_ld(b)));
+}
+static inline __attribute__((always_inline)) u128 spu_fma(u128 a, u128 b, u128 c) {
+#ifdef __FMA__
+    return spu__ff_st(_mm256_fmadd_pd(spu__ff_ld(a), spu__ff_ld(b), spu__ff_ld(c)));
+#else
+    return spu__ff_st(_mm256_add_pd(_mm256_mul_pd(spu__ff_ld(a), spu__ff_ld(b)), spu__ff_ld(c)));
+#endif
+}
+static inline __attribute__((always_inline)) u128 spu_fms(u128 a, u128 b, u128 c) {
+#ifdef __FMA__
+    return spu__ff_st(_mm256_fmsub_pd(spu__ff_ld(a), spu__ff_ld(b), spu__ff_ld(c)));
+#else
+    return spu__ff_st(_mm256_sub_pd(_mm256_mul_pd(spu__ff_ld(a), spu__ff_ld(b)), spu__ff_ld(c)));
+#endif
+}
+static inline __attribute__((always_inline)) u128 spu_fnms(u128 a, u128 b, u128 c) {
+#ifdef __FMA__
+    return spu__ff_st(_mm256_fnmadd_pd(spu__ff_ld(a), spu__ff_ld(b), spu__ff_ld(c)));
+#else
+    return spu__ff_st(_mm256_sub_pd(spu__ff_ld(c), _mm256_mul_pd(spu__ff_ld(a), spu__ff_ld(b))));
+#endif
+}
 #elif defined(__AVX2__) && !defined(SPU_SCALAR_HELPERS)
 /* The NEON fast path above, on x86 with AVX2: the four lanes widened to one f64x4 (exact),
  * the operation, the 29 low significand bits cleared, narrowed (exact). Same lane rules: an

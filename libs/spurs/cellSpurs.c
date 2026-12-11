@@ -2122,7 +2122,7 @@ static void spurs_worker_wake_option_read(void)
 {
     if (s_spurs_worker_wake >= 0) return;
     const char* e = getenv("PS3RECOMP_SPURS_WORKER_WAKE");
-    s_spurs_worker_wake = e && !strcmp(e, "1");
+    s_spurs_worker_wake = !(e && !strcmp(e, "0"));
 }
 static CONDITION_VARIABLE* spurs_worker_cv(struct SpursInst* si, struct SpursPmSlot* slot)
 {
@@ -2229,8 +2229,16 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 int flagged = vm_read8(ea + SPURS_WKL_FLAG_RECV) == wid &&
                               vm_read32(ea + SPURS_WKL_FLAG_WORD) == 0;
                 const int real = spurs_real_admission();
+                u32 idle_req = (!si->is2 && wid < 16u) ? vm_read8(ea + SPURS_WKL_IDLE2 + wid) : 0u;
+                /* Honor cellSpursRequestIdleSpu: while a workload is actively
+                 * running (active > 0) and requested idle SPUs, immediately
+                 * admit additional eligible idle lanes up to
+                 * min(maxcont, ready + idle_req) so multi-SPU job queues
+                 * (e.g. Wws_Job/MeshJobs0) fan out across all SPUs in parallel. */
+                int idle_admit = (idle_req > 0 && si->active[wid] > 0 &&
+                                  si->active[wid] < ready + idle_req);
                 int kicked = (real ? ready > si->active[wid] : ready != 0) ||
-                             (signal & wkl_signal_bit(wid)) || flagged;
+                             (signal & wkl_signal_bit(wid)) || flagged || idle_admit;
                 if (kicked) si->idle[wid] = 0;
                 if (!kicked && (kick_pass || real || (si->pass_no & ((1u << si->idle[wid]) - 1))))
                     continue;
