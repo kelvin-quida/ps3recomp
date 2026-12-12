@@ -149,6 +149,7 @@ static int gcm_flip_executed_take(void)
 }
 static int s_flip_pacing = -1;              /* PS3RECOMP_GCM_FLIP_PACING: -1 unread, 0 fixed, 1 adaptive */
 static void gcm_flip_adaptive_poll(void);   /* below */
+static void gcm_ref_reset(void);            /* below */
 /* ponytail: fixed headroom, far above one frame's commands (Simpsons ~10 KB);
  * derive it from the observed per-frame volume if a title outgrows it. */
 #define GCM_FLIP_WRAP_BYTES 0x40000u
@@ -699,6 +700,7 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
     vm_write32(GCM_CONTROL_GUEST_ADDR + 0, 0);
     vm_write32(GCM_CONTROL_GUEST_ADDR + 4, 0);
     vm_write32(GCM_CONTROL_GUEST_ADDR + 8, 0);
+    gcm_ref_reset();
 
     /* Watch SPU DMA for pushbuffers. A title that builds its command stream on
      * an SPU never tells libgcm where that stream is, so the write is the only
@@ -910,7 +912,12 @@ static volatile LONG s_gcm_pending = 0;    /* bit0 = vblank, bit1 = flip */
 /* Wakes one guest thread blocked in a semaphore wait, which then pumps (see
  * ppu_gcm_wait_pump). Auto-reset; NULL until the first such wait. */
 static HANDLE s_gcm_pump_ev = NULL;
-static void gcm_pump_wake(void) { if (s_gcm_pump_ev) SetEvent(s_gcm_pump_ev); }
+static HANDLE s_gcm_intr_ev = NULL;
+static void gcm_pump_wake(void)
+{
+    if (s_gcm_pump_ev) SetEvent(s_gcm_pump_ev);
+    if (s_gcm_intr_ev) SetEvent(s_gcm_intr_ev);
+}
 #define GCM_PENDING_SET(bits)  (InterlockedOr(&s_gcm_pending, (bits)), gcm_pump_wake())
 #define GCM_PENDING_TAKE()     InterlockedExchange(&s_gcm_pending, 0)
 static volatile LONG s_gcm_pumping = 0;
@@ -1047,6 +1054,7 @@ void* ppu_gcm_wait_pump(void (**pump)(void))
  * delivered inside its DisplayFlip thread, cleared that record, DisplayFlip's
  * own unlock was skipped and the lock leaked, freezing the game. */
 void ppu_gcm_pump(void);
+static int gcm_ucmd_pop_ready(u32* out_cmd);
 static unsigned long s_gcm_intr_tid = 0;
 static int gcm_handler_thread_on(void)
 {
@@ -1061,7 +1069,13 @@ static void gcm_intr_main(void* unused)
     (void)unused;
     s_gcm_intr_tid = (unsigned long)GetCurrentThreadId();
 #ifdef _WIN32
-    for (;;) { ppu_gcm_pump(); Sleep(1); }
+    for (;;) {
+        ppu_gcm_pump();
+        if (!s_gcm_pending && !s_user_pending) {
+            if (s_gcm_intr_ev) WaitForSingleObject(s_gcm_intr_ev, 1);
+            else               Sleep(1);
+        }
+    }
 #else
     for (;;) { ppu_gcm_pump(); usleep(250); }
 #endif
@@ -1078,8 +1092,16 @@ void ppu_gcm_pump(void)
     if (!s_gcm_pending && !s_user_pending) return;
     if (gcm_handler_thread_on() && (unsigned long)GetCurrentThreadId() != s_gcm_intr_tid) {
         static volatile long started = 0;
-        if (!started && InterlockedCompareExchange(&started, 1, 0) == 0)
+        if (!started && InterlockedCompareExchange(&started, 1, 0) == 0) {
+#ifdef _WIN32
+            if (!s_gcm_intr_ev) {
+                HANDLE e = CreateEventA(NULL, FALSE, FALSE, NULL);
+                if (e && InterlockedCompareExchangePointer((PVOID volatile*)&s_gcm_intr_ev, e, NULL) != NULL)
+                    CloseHandle(e);
+            }
+#endif
             ps3_guest_host_thread_start(gcm_intr_main, NULL);
+        }
         return;   /* only the interrupt thread delivers */
     }
     if (!GCM_PUMP_TRY_ENTER()) return;
@@ -1116,8 +1138,13 @@ void ppu_gcm_pump(void)
     }
     if (user) {
         u32 cmd = (u32)user;
-        if (s_user_handler_opd && g_ps3_guest_caller) {
-            g_ps3_guest_caller(s_user_handler_opd, (uint64_t)cmd, 0, 0, 0, 0, 0, 0, 0);
+        for (;;) {
+            GCM_USER_STORE(cmd);
+            if (s_user_handler_opd && g_ps3_guest_caller) {
+                g_ps3_guest_caller(s_user_handler_opd, (uint64_t)cmd, 0, 0, 0, 0, 0, 0, 0);
+            }
+            if (!gcm_ucmd_pop_ready(&cmd))
+                break;
         }
     }
     GCM_PUMP_LEAVE();
@@ -1818,8 +1845,37 @@ int cellGcm_take_flip_pending_synced(void)
  * for >= 16 ms, like hardware. (Throttling the DRAIN at fence boundaries
  * instead starved wrap recycles and wedged the backend -- don't.) */
 #define GCM_REF_QLEN 4096
+#define GCM_UCMD_QLEN 512
+#define GCM_REF_MIN_GAP_NS  1000000ull  /* 1 ms minimum visibility per published ref */
+#define GCM_REF_UCMD_GAP_NS 3000000ull  /* 3 ms when a user command woke a condvar equality waiter */
+typedef struct GcmPendingUcmd {
+    u32 cmd;
+    u32 after_head;
+} GcmPendingUcmd;
 static u32 s_ref_q[GCM_REF_QLEN];
-static volatile u32 s_ref_qhead = 0, s_ref_qtail = 0;   /* single producer+consumer: the ticker */
+static GcmPendingUcmd s_ucmd_q[GCM_UCMD_QLEN];
+static volatile u32 s_ref_qhead = 0, s_ref_qtail = 0;
+static u32 s_ucmd_head = 0, s_ucmd_tail = 0;
+static SRWLOCK s_ref_pub_lock = SRWLOCK_INIT;
+static u64 s_ref_last_pub_ns = 0;
+static int s_ref_has_pub = 0;
+static int s_ref_last_had_ucmd = 0;
+static u64 (*s_ref_clock)(void) = get_timestamp_ns;
+void cellGcmQueueUserCommand(u32 cmd);
+static void gcm_fifo_queue_user_command(u32 cmd);
+
+static void gcm_ref_reset(void)
+{
+    AcquireSRWLockExclusive(&s_ref_pub_lock);
+    s_ref_qhead = 0;
+    s_ref_qtail = 0;
+    s_ucmd_head = 0;
+    s_ucmd_tail = 0;
+    s_ref_last_pub_ns = 0;
+    s_ref_has_pub = 0;
+    s_ref_last_had_ucmd = 0;
+    ReleaseSRWLockExclusive(&s_ref_pub_lock);
+}
 
 /* A JUMP/CALL whose target has no IO mapping must not be taken. Taking one
  * teleports the walker into unmapped space, where it can never reach `put`
@@ -1997,46 +2053,34 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
      * every one twice. */
     u32 from = (*getoff <= land) ? *getoff : s_last_ring_off;
     if (from < land) {
-        unsigned rescued = 0;
-        for (u32 io = from; io + 8 <= land; io += 4) {
-            u32 ea = gcm_io2ea(io); if (!ea) continue;
-            u32 w = vm_read32(ea);
-            /* A flip marker skipped here will never be reached: count it, or
-             * every flip after it waits for the drain forever. */
-            if ((w & 0xFFFFFF00u) == GCM_FLIP_MARKER &&
-                s_fifo_flips_reached != s_fifo_flips_queued) { s_fifo_flips_reached++; continue; }
-            if ((w >> 29) != 0 || (w & 0x1FFCu) != 0x0050u) continue;
-            u32 dea = gcm_io2ea(io + 4); if (!dea) continue;
-            gcm_ref_push_at(vm_read32(dea), io);
-            rescued++;
-        }
-        /* Fences are not the only sync writes a title waits on. Walk the
-         * skipped range as a command stream (each header and its data; NOPs,
-         * flip markers and self-JUMP parks stepped over, forward JUMPs inside the range
-         * followed; stopping at anything else that is not a method header) and
-         * replay the label releases in it as well: NV406E SEMAPHORE_RELEASE
-         * (0x6C, at the offset 0x64 set) and the NV4097 back-end and
-         * texture-read releases (0x1D70/0x1D74 at the 0x1D6C offset, in the
-         * 0x01A4 context), the latter through rsx_process_method so they land
-         * exactly where the walker would have written them. inFAMOUS 2 waits
-         * on a 0x1D74 release from an SPU-filled command block; a resync that
-         * skipped it left the title waiting for the rest of the run. Draws in
-         * the range are still lost. */
+        /* Walk the skipped range as a command stream first so SET_REFERENCE,
+         * USER_COMMAND, flip markers, and label releases stay in strict FIFO
+         * order (a paired USER_COMMAND must not overtake or wait past its
+         * own SET_REFERENCE). If the walk hits an unparseable word before
+         * `land`, sweep the tail linearly for any surviving fences/flips. */
         static rsx_state s_resync_state;   /* the sync methods do not touch it */
-        unsigned labels = 0, usercmds = 0;
+        unsigned rescued = 0, labels = 0, usercmds = 0;
+        u32 tail_from = land;
         for (u32 io = from; io + 4 <= land; ) {
-            const u32 ea = gcm_io2ea(io); if (!ea) break;
+            const u32 ea = gcm_io2ea(io);
+            if (!ea) { tail_from = io; break; }
             const u32 w = vm_read32(ea), type = w >> 29;
-            if (w == 0 || (w & 0xFFFFFF00u) == GCM_FLIP_MARKER) { io += 4; continue; }   /* NOP, flip (counted above) */
+            if (w == 0) { io += 4; continue; }
+            if ((w & 0xFFFFFF00u) == GCM_FLIP_MARKER) {
+                if (s_fifo_flips_reached != s_fifo_flips_queued) s_fifo_flips_reached++;
+                io += 4;
+                continue;
+            }
             if ((w & 0xE0000003u) == 0x20000000u || (w & 3u) == 1u) {   /* JUMP */
                 const u32 tgt = ((w & 3u) == 1u) ? (w & ~3u) : (w & 0x1FFFFFFCu);
                 if (tgt == io) { io += 4; continue; }   /* a park */
                 if (tgt > io && tgt < land) { io = tgt; continue; }
+                tail_from = io;
                 break;
             }
-            if (type != 0 && type != 2) break;          /* CALL, RETURN, or not a header */
+            if (type != 0 && type != 2) { tail_from = io; break; }      /* CALL, RETURN, or not a header */
             const u32 count = (w >> 18) & 0x7FFu, method = w & 0x1FFCu, subch = (w >> 13) & 7u;
-            if (!count || io + 4 + count * 4 > land) break;
+            if (!count || io + 4 + count * 4 > land) { tail_from = io; break; }
             for (u32 i = 0; i < count; i++) {
                 const u32 dea = gcm_io2ea(io + 4 + i * 4); if (!dea) break;
                 const u32 m = (type == 0) ? method + i * 4 : method, v = vm_read32(dea);
@@ -2044,12 +2088,12 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
                 if (subch == 7 && m == 0x0B00u) {
                     extern void rsx_raise_user_cmd(u32 arg);
                     rsx_raise_user_cmd(v);
-                    if (s_user_handler_opd) cellGcmQueueUserCommand(v);
+                    if (s_user_handler_opd) gcm_fifo_queue_user_command(v);
                     usercmds++;
                     continue;
                 }
                 if (mfull == 0xEB04u) {
-                    cellGcmQueueUserCommand(v);
+                    gcm_fifo_queue_user_command(v);
                     usercmds++;
                     continue;
                 }
@@ -2059,7 +2103,10 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
                     continue;
                 }
                 if (subch != 0) continue;
-                if (m == 0x64u) s_sema_offset = v;
+                if (m == 0x0050u && type == 0) {
+                    gcm_ref_push_at(v, io);
+                    rescued++;
+                } else if (m == 0x64u) s_sema_offset = v;
                 else if (m == 0x6Cu) {
                     atomic_thread_fence(memory_order_release);
                     vm_write32(GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu), v);
@@ -2070,6 +2117,16 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
                 }
             }
             io += 4 + count * 4;
+        }
+        for (u32 io = tail_from; io + 8 <= land; io += 4) {
+            u32 ea = gcm_io2ea(io); if (!ea) continue;
+            u32 w = vm_read32(ea);
+            if ((w & 0xFFFFFF00u) == GCM_FLIP_MARKER &&
+                s_fifo_flips_reached != s_fifo_flips_queued) { s_fifo_flips_reached++; continue; }
+            if ((w >> 29) != 0 || (w & 0x1FFCu) != 0x0050u) continue;
+            u32 dea = gcm_io2ea(io + 4); if (!dea) continue;
+            gcm_ref_push_at(vm_read32(dea), io);
+            rescued++;
         }
         if (rescued || labels || usercmds) { static int m = 0; if (PS3_LOG_FIRST(m, 8))
             fprintf(stderr, "[cellGcmSys] resync rescued %u fence(s), %u label"
@@ -2105,18 +2162,72 @@ static void gcm_fifo_dump_around(u32 getoff)
 }
 
 
+static int gcm_ucmd_pop_ready_locked(u32 head_seq, u32* out_cmd)
+{
+    if (s_ucmd_head == s_ucmd_tail)
+        return 0;
+    const GcmPendingUcmd* e = &s_ucmd_q[s_ucmd_head % GCM_UCMD_QLEN];
+    if ((s32)(head_seq - e->after_head) < 0)
+        return 0;
+    *out_cmd = e->cmd;
+    s_ucmd_head++;
+    return 1;
+}
+
+static int gcm_ucmd_pop_ready(u32* out_cmd)
+{
+    int got;
+    AcquireSRWLockExclusive(&s_ref_pub_lock);
+    got = gcm_ucmd_pop_ready_locked(s_ref_qhead, out_cmd);
+    ReleaseSRWLockExclusive(&s_ref_pub_lock);
+    return got;
+}
+
 static void gcm_ref_push_at(u32 v, u32 getoff)
 {
     { static int _d = -1; if (_d < 0) _d = getenv("GCM_REFLOG") ? 1 : 0;
       if (_d) fprintf(stderr, "[refq] drained fence 0x%X at getoff=%08X\n", v, getoff); }
+    u32 dropped_cmd = 0;
+    int has_dropped = 0;
+    AcquireSRWLockExclusive(&s_ref_pub_lock);
     u32 t = s_ref_qtail;
     if (t - s_ref_qhead >= GCM_REF_QLEN) {   /* overflow: drop oldest (keeps liveness) */
-        s_ref_qhead++;
+        const u32 next_h = s_ref_qhead + 1u;
+        s_ref_qhead = next_h;
+        has_dropped = gcm_ucmd_pop_ready_locked(next_h, &dropped_cmd);
         static int _o = 0;
         if (PS3_LOG_FIRST(_o, 4)) fprintf(stderr, "[cellGcmSys] fence queue overflow -- oldest dropped\n");
     }
     s_ref_q[t % GCM_REF_QLEN] = v;
     s_ref_qtail = t + 1;
+    ReleaseSRWLockExclusive(&s_ref_pub_lock);
+    if (has_dropped) cellGcmQueueUserCommand(dropped_cmd);
+}
+
+/* Preserve RSX FIFO ordering between SET_REFERENCE and USER_COMMAND: if prior
+ * fences (or earlier queued usercmds) are still pending, hold the interrupt until
+ * its prerequisite fence reaches ctrl->ref so woken handlers never read a stale ref. */
+static void gcm_fifo_queue_user_command(u32 cmd)
+{
+    int queue_now = 0, has_evicted = 0;
+    u32 evicted = 0;
+    AcquireSRWLockExclusive(&s_ref_pub_lock);
+    if (s_ref_qhead != s_ref_qtail || s_ucmd_head != s_ucmd_tail) {
+        if (s_ucmd_tail - s_ucmd_head >= GCM_UCMD_QLEN) {
+            evicted = s_ucmd_q[s_ucmd_head % GCM_UCMD_QLEN].cmd;
+            s_ucmd_head++;
+            has_evicted = 1;
+        }
+        GcmPendingUcmd* slot = &s_ucmd_q[s_ucmd_tail % GCM_UCMD_QLEN];
+        slot->cmd = cmd;
+        slot->after_head = s_ref_qtail;
+        s_ucmd_tail++;
+    } else {
+        queue_now = 1;
+    }
+    ReleaseSRWLockExclusive(&s_ref_pub_lock);
+    if (has_evicted) cellGcmQueueUserCommand(evicted);
+    if (queue_now) cellGcmQueueUserCommand(cmd);
 }
 
 /* Global fence-publication counter: lets the lwmutex convoy trace correlate a
@@ -2134,20 +2245,60 @@ unsigned long long ps3_qpc_us(void)
     return (unsigned long long)(n.QuadPart / (f.QuadPart / 1000000));
 }
 
-static void gcm_ref_publish_one(void)
+static void gcm_ref_publish_one_locked(int respect_gap, int* fire_ucmd, u32* ucmd_val, int* dry)
 {
-    u32 h = s_ref_qhead;
-    if (h == s_ref_qtail) return;
-    vm_write32(GCM_CONTROL_GUEST_ADDR + 8, s_ref_q[h % GCM_REF_QLEN]);
+    *fire_ucmd = 0;
+    *ucmd_val = 0;
+    const u32 h = s_ref_qhead;
+    if (h == s_ref_qtail) {
+        if (dry) *dry = 1;
+        return;
+    }
+    const u64 now = s_ref_clock();
+    if (respect_gap && s_ref_has_pub) {
+        const u64 min_gap = s_ref_last_had_ucmd ? GCM_REF_UCMD_GAP_NS : GCM_REF_MIN_GAP_NS;
+        if (now >= s_ref_last_pub_ns && (now - s_ref_last_pub_ns) < min_gap) {
+            if (dry) *dry = 0;
+            return;
+        }
+    }
+    const u32 val = s_ref_q[h % GCM_REF_QLEN];
+    vm_write32(GCM_CONTROL_GUEST_ADDR + 8, val);
+    atomic_thread_fence(memory_order_release);
     /* stderr, deliberately: [DRAIN] uses printf and stdout is block-buffered
      * when redirected, so its interleaving with an stderr probe is not a
      * timeline. Same stream = same ordering. */
     { static int _rd = -1; if (_rd < 0) _rd = getenv("GCM_REFPUB") ? 1 : 0;
       if (_rd) { static unsigned long _n = 0; if (++_n <= 24)
         fprintf(stderr, "[refpub] t=%lluus #%lu wrote 0x%08X -> readback 0x%08X\n", ps3_qpc_us(), _n,
-                s_ref_q[h % GCM_REF_QLEN], vm_read32(GCM_CONTROL_GUEST_ADDR + 8)); } }
-    s_ref_qhead = h + 1;
+                val, vm_read32(GCM_CONTROL_GUEST_ADDR + 8)); } }
+    const u32 next_h = h + 1u;
+    s_ref_qhead = next_h;
+    *fire_ucmd = gcm_ucmd_pop_ready_locked(next_h, ucmd_val);
+    s_ref_last_pub_ns = now;
+    s_ref_has_pub = 1;
+    s_ref_last_had_ucmd = *fire_ucmd;
     g_gcm_ref_pub_count++;
+    if (dry) *dry = (s_ref_qhead == s_ref_qtail);
+}
+
+static void gcm_walker_wake(void);
+
+static void gcm_ref_publish_due(int try_lock, int kick_when_dry)
+{
+    if (try_lock) {
+        if (!TryAcquireSRWLockExclusive(&s_ref_pub_lock))
+            return;
+    } else {
+        AcquireSRWLockExclusive(&s_ref_pub_lock);
+    }
+    int dry = 0, fire_ucmd = 0;
+    u32 ucmd_val = 0;
+    gcm_ref_publish_one_locked(1, &fire_ucmd, &ucmd_val, &dry);
+    ReleaseSRWLockExclusive(&s_ref_pub_lock);
+    if (fire_ucmd) cellGcmQueueUserCommand(ucmd_val);
+    if (kick_when_dry && dry)
+        gcm_walker_wake();             /* dry: ask the present thread to walk */
 }
 
 /* Read-driven fence publication. cellGcmFinish / FIFO-space waits spin-read the
@@ -2157,10 +2308,9 @@ static void gcm_ref_publish_one(void)
  * waiter stalls seconds per fence (the [finspin] boot crawl; the game is not
  * deadlocked, just starved). Let the spinning reader drive publication too:
  * this is called from vm_read32 on each ref read, advancing one queued fence,
- * globally paced to at most one per millisecond so every value stays visible
- * >= 1 ms to any equality-waiter (no skip-past). Decoupled from present, so a
- * wait makes progress even when the ticker is starved. Idempotent + additive:
- * it only ever publishes fences the ticker would eventually publish anyway. */
+ * globally paced so every value stays visible >= 1 ms (3 ms when a user
+ * command wakes a condvar equality-waiter) without skipping past. Decoupled from
+ * present, so a wait makes progress even when the ticker is starved. */
 /* Serializes the FIFO walker between the 60 Hz present thread and the
  * poll-path below. TryAcquire on the poll path avoids re-entrancy (the walker
  * itself performs guest reads) and never blocks a spinning game thread. */
@@ -2237,29 +2387,9 @@ void cellGcm_fifo_kick_wait(unsigned ms)
  * multi-threaded; the SPSC queue head raced and publication order broke --
  * boot froze with all threads parked on fences that were never published in
  * order). TryAcquire: a contended poll just reads the current ref. */
-static SRWLOCK s_ref_pub_lock = SRWLOCK_INIT;
-
 void cellGcm_ref_on_poll(void)
 {
-    /* Pace: leave each published value observable for >= ~200us of spins
-     * (equality-waiters at any poll rate see every value; still ~5000/s so
-     * loading's fence storms clear in seconds, not minutes). */
-    static LARGE_INTEGER s_freq;
-    static volatile LONGLONG s_last_pub;
-    if (!TryAcquireSRWLockExclusive(&s_ref_pub_lock))
-        return;
-    if (!s_freq.QuadPart) QueryPerformanceFrequency(&s_freq);
-    LARGE_INTEGER now; QueryPerformanceCounter(&now);
-    LONGLONG min_gap = s_freq.QuadPart / 5000;          /* ~200us */
-    int dry = 0;
-    if (now.QuadPart - s_last_pub >= min_gap) {
-        gcm_ref_publish_one();
-        s_last_pub = now.QuadPart;
-        dry = (s_ref_qhead == s_ref_qtail);
-    }
-    ReleaseSRWLockExclusive(&s_ref_pub_lock);
-    if (dry && s_gcm_kick_ev)
-        SetEvent(s_gcm_kick_ev);       /* dry: ask the present thread to walk */
+    gcm_ref_publish_due(1, 1);
 }
 
 static uint64_t s_ft_sema_t0;          /* PS3_FTRACE: when the walker began waiting on the current acquire */
@@ -3053,7 +3183,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      * reading that event; its handler runs from the pump.
                      * The `continue` skips the 0xEB00 case below, so queue
                      * it for the pump here. */
-                    if (s_user_handler_opd) cellGcmQueueUserCommand(vm_read32(dea));
+                    if (s_user_handler_opd) gcm_fifo_queue_user_command(vm_read32(dea));
                     continue;
                 }
                 /* GCM_SUBCH1_3D=1: treat subchannel 1 as the 3D object too.
@@ -3174,7 +3304,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  * the draw-engine call above does. */
                 { const u32 mfull = (subch << 13) | m;
                 if (mfull == 0xEB00u || mfull == 0xEB04u) {
-                    cellGcmQueueUserCommand(vm_read32(dea));
+                    gcm_fifo_queue_user_command(vm_read32(dea));
                 } else if (mfull == 0xE920u || mfull == 0xE924u) {
                     cellGcmSetFlipCommand(vm_read32(dea) & 7u);
                 } else if (subch == 0 || (subch == 1 && !s1_2d)) {
@@ -3377,9 +3507,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * If the overflow survives this, `get` is not what it consults. */
     vm_write32(GCM_CONTROL_GUEST_ADDR + 4, gcm_get_eq_put() ? put : s_fifo_getoff);
 
-    AcquireSRWLockExclusive(&s_ref_pub_lock);                           /* ref */
-    gcm_ref_publish_one();
-    ReleaseSRWLockExclusive(&s_ref_pub_lock);
+    gcm_ref_publish_due(0, 0);
 }
 
 /* FIFO command-buffer-full callback body. The title's inline gcmReserve calls
@@ -3671,11 +3799,11 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
         gcm_set_current_display_buffer(bufferId);
         s_flip_pending = 1;   /* ticker: present BEFORE the next drain */
         s_flip_request_count++;
-        s_flip_direct_pending = 1;
     }
     /* Flip requested but not yet shown: a subsequent cellGcmSetWaitFlip blocks
      * until the present thread's cellGcmTickFlip marks it done (vsync). */
     FLIP_LOCK();
+    if (!in_fifo) s_flip_direct_pending = 1;
     s_flip_status = CELL_GCM_FLIP_STATUS_WAITING;
     s_flip_req_seq++;
     FLIP_UNLOCK();
@@ -4836,13 +4964,25 @@ s32 cellGcmSetFlipImmediate(u32 bufferId)
 {
     /* If DisplayFlip timed out while render_frame() was still presenting this
      * exact bufferId and retried SetFlipImmediate, do NOT re-queue a duplicate
-     * empty present or bump s_flip_req_seq (which would suppress FlipCB). */
+     * empty present or bump s_flip_req_seq (which would suppress FlipCB).
+     * Only deduplicate while an unexecuted direct/FIFO flip is still pending;
+     * otherwise a same-buffer flip after ResetFlipStatus or a retry after
+     * gcm_flip_executed_take() already consumed s_flip_direct_pending would
+     * leave s_flip_status WAITING with no completion ever arriving. */
     { static int s_pf_dedup = -1;
       if (s_pf_dedup < 0) { const char* e = getenv("GCM_PREPARE_FLIP_ONLY"); s_pf_dedup = (e && atoi(e)) ? 1 : 0; }
-      if (s_pf_dedup && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING &&
-          bufferId == s_current_display_buffer_id) {
-          gcm_walker_wake();
-          return CELL_OK;
+      if (s_pf_dedup) {
+          FLIP_LOCK();
+          const int still_in_flight =
+              s_flip_status == CELL_GCM_FLIP_STATUS_WAITING &&
+              bufferId == s_current_display_buffer_id &&
+              (s_flip_direct_pending != 0 ||
+               s_fifo_flips_reached != s_fifo_flips_completed);
+          FLIP_UNLOCK();
+          if (still_in_flight) {
+              gcm_walker_wake();
+              return CELL_OK;
+          }
       } }
     static int s_log_n = 0;
     if (s_log_n < 16 || (s_log_n % 5000) == 0)
