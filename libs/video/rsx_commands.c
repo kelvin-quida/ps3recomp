@@ -96,6 +96,9 @@ void rsx_state_init(rsx_state* state)
     /* Colour target A, as libgcm sets up. With 0 (NONE) a title that never
      * writes the register would look like it draws depth only. */
     state->color_target = 1;
+    for (int _i = 0; _i < RSX_MAX_RENDER_TARGETS; _i++)
+        state->surface_color_dma[_i] = CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER;
+    state->surface_zeta_dma = CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER;
 
     /* Default color mask: all channels writable (A|R|G|B) */
     state->color_mask = 0x01010101;
@@ -143,6 +146,26 @@ void rsx_state_init(rsx_state* state)
 static int process_surface_method(rsx_state* state, u32 method, u32 data)
 {
     switch (method) {
+    case NV4097_SET_CONTEXT_DMA_COLOR_A:
+        state->surface_color_dma[0] = data;
+        state->surface_dirty = 1;
+        return 0;
+    case NV4097_SET_CONTEXT_DMA_COLOR_B:
+        state->surface_color_dma[1] = data;
+        state->surface_dirty = 1;
+        return 0;
+    case NV4097_SET_CONTEXT_DMA_COLOR_C:
+        state->surface_color_dma[2] = data;
+        state->surface_dirty = 1;
+        return 0;
+    case NV4097_SET_CONTEXT_DMA_COLOR_D:
+        state->surface_color_dma[3] = data;
+        state->surface_dirty = 1;
+        return 0;
+    case NV4097_SET_CONTEXT_DMA_ZETA:
+        state->surface_zeta_dma = data;
+        state->surface_dirty = 1;
+        return 0;
     case NV4097_SET_SURFACE_FORMAT:
         state->surface_format = data;
         state->surface_dirty = 1;
@@ -591,7 +614,12 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         return 0;
       } }
     if ((method >= 0x200 && method <= 0x23C) ||
-        (method >= 0x280 && method <= 0x28C))
+        (method >= 0x280 && method <= 0x28C) ||
+        method == NV4097_SET_CONTEXT_DMA_COLOR_A ||
+        method == NV4097_SET_CONTEXT_DMA_COLOR_B ||
+        method == NV4097_SET_CONTEXT_DMA_COLOR_C ||
+        method == NV4097_SET_CONTEXT_DMA_COLOR_D ||
+        method == NV4097_SET_CONTEXT_DMA_ZETA)
         return process_surface_method(state, method, data);
 
     /* Texture methods: 0x1A00..0x1A00 + 16*0x20 - 1 */
