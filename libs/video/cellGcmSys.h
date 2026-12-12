@@ -449,6 +449,11 @@ void cellGcmQueueUserCommand(u32 cmd);
 /* Invalidate tile */
 s32 cellGcmSetInvalidateTile(u8 index);
 
+/* Backend hooks (not guest APIs): surface invalidation queue for unmaps /
+ * tile teardown and monotonic 2D-engine write counter for offscreen RTs. */
+int cellGcm_pop_surface_inval(u8* loc, u32* off, u32* size);
+u32 cellGcm_2d_write_gen(void);
+
 /* EA IO address remap (stub) */
 void cellGcmSortRemapEaIoAddress(void);
 

@@ -349,6 +349,12 @@ static volatile LONG s_user_command = 0;
 static volatile LONG64 s_user_pending = 0;
 #define GCM_USER_PENDING_STORE(value) InterlockedExchange64(&s_user_pending, (LONG64)(value))
 #define GCM_USER_PENDING_TAKE() ((u64)InterlockedExchange64(&s_user_pending, 0))
+static volatile LONG s_surf_inval_lock = 0;
+#define SURF_INVAL_LOCK()   do { while (InterlockedCompareExchange(&s_surf_inval_lock, 1, 0)) YieldProcessor(); } while (0)
+#define SURF_INVAL_UNLOCK() InterlockedExchange(&s_surf_inval_lock, 0)
+static volatile LONG s_gcm_2d_write_gen = 0;
+#define GCM_2D_GEN_INC() ((void)InterlockedIncrement(&s_gcm_2d_write_gen))
+#define GCM_2D_GEN_LOAD() ((u32)InterlockedCompareExchange((volatile LONG*)&s_gcm_2d_write_gen, 0, 0))
 #else
 #include <stdatomic.h>
 static atomic_uint s_user_command = 0;
@@ -356,7 +362,59 @@ static atomic_uint s_user_command = 0;
 static _Atomic(u64) s_user_pending = 0;
 #define GCM_USER_PENDING_STORE(value) atomic_store(&s_user_pending, (value))
 #define GCM_USER_PENDING_TAKE() atomic_exchange(&s_user_pending, 0)
+static volatile int s_surf_inval_lock = 0;
+#define SURF_INVAL_LOCK()   do { while (__atomic_exchange_n(&s_surf_inval_lock, 1, __ATOMIC_ACQUIRE)) {} } while (0)
+#define SURF_INVAL_UNLOCK() __atomic_store_n(&s_surf_inval_lock, 0, __ATOMIC_RELEASE)
+static atomic_uint s_gcm_2d_write_gen = 0;
+#define GCM_2D_GEN_INC() ((void)atomic_fetch_add_explicit(&s_gcm_2d_write_gen, 1u, memory_order_release))
+#define GCM_2D_GEN_LOAD() ((u32)atomic_load_explicit(&s_gcm_2d_write_gen, memory_order_acquire))
 #endif
+
+/* Ring buffer of invalidated guest surface ranges (IO unmaps / tile teardown)
+ * drained by the RSX backend to purge stale cached offscreen surfaces. */
+#define GCM_SURF_INVAL_CAP 256u
+typedef struct {
+    u8  loc;
+    u32 off;
+    u32 size;
+} GcmSurfInvalEntry;
+static GcmSurfInvalEntry s_surf_inval[GCM_SURF_INVAL_CAP];
+static u32 s_surf_inval_head = 0;
+static u32 s_surf_inval_tail = 0;
+
+static void gcm_push_surface_inval(u8 loc, u32 off, u32 size)
+{
+    if (!size) return;
+    SURF_INVAL_LOCK();
+    u32 next = (s_surf_inval_head + 1u) & (GCM_SURF_INVAL_CAP - 1u);
+    if (next == s_surf_inval_tail)
+        s_surf_inval_tail = (s_surf_inval_tail + 1u) & (GCM_SURF_INVAL_CAP - 1u);
+    s_surf_inval[s_surf_inval_head].loc  = loc;
+    s_surf_inval[s_surf_inval_head].off  = off;
+    s_surf_inval[s_surf_inval_head].size = size;
+    s_surf_inval_head = next;
+    SURF_INVAL_UNLOCK();
+}
+
+int cellGcm_pop_surface_inval(u8* loc, u32* off, u32* size)
+{
+    int got = 0;
+    SURF_INVAL_LOCK();
+    if (s_surf_inval_tail != s_surf_inval_head) {
+        if (loc)  *loc  = s_surf_inval[s_surf_inval_tail].loc;
+        if (off)  *off  = s_surf_inval[s_surf_inval_tail].off;
+        if (size) *size = s_surf_inval[s_surf_inval_tail].size;
+        s_surf_inval_tail = (s_surf_inval_tail + 1u) & (GCM_SURF_INVAL_CAP - 1u);
+        got = 1;
+    }
+    SURF_INVAL_UNLOCK();
+    return got;
+}
+
+u32 cellGcm_2d_write_gen(void)
+{
+    return GCM_2D_GEN_LOAD();
+}
 
 /* Tile configuration (up to 15 tiles, 8 commonly used) */
 static CellGcmTileInfo s_tiles[CELL_GCM_MAX_TILE_COUNT];
@@ -1458,6 +1516,7 @@ static void nv3089_blit(void)
                          srow + (u32)(su >> 20) * 4, 4);
               }
           } }
+        GCM_2D_GEN_INC();
         { static int _n = 0; static int cap = -1;
           if (cap < 0) { const char* e = getenv("NV3089_DBG"); cap = e ? atoi(e) : 0; }
           if (cap && _n < cap) { _n++;
@@ -1593,6 +1652,7 @@ static void nv3089_blit(void)
         const u32 y1 = (out_y + out_h < cy1) ? out_y + out_h : cy1;
         nv3089_engine_wrote(dst_pitch, x0, y0, x1, y1);
     }
+    GCM_2D_GEN_INC();
     { static int _n = 0; static int cap = -1;
       if (cap < 0) { const char* e = getenv("NV3089_DBG"); cap = e ? atoi(e) : 0; }
       if (cap && _n < cap) { _n++;
@@ -1680,9 +1740,11 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
             if (gcm_rect_tiled(local, at, 4, 1)) {
                 const u8 word[4] = { (u8)(data >> 24), (u8)(data >> 16), (u8)(data >> 8), (u8)data };
                 rsx_tiled_write(&s_gcm_mem, RSX_LOCATION_MAIN, at, word, 4);
+                GCM_2D_GEN_INC();
                 return;
             }
             vm_write32(base + py * dst_pitch + px * 4, data);
+            GCM_2D_GEN_INC();
             return;
         }
         return;
@@ -4139,6 +4201,7 @@ s32 cellGcmUnmapEaIoAddress(u32 ea)
 
     printf("[cellGcmSys] UnmapEaIoAddress(ea=0x%08X)\n", ea);
 
+    gcm_push_surface_inval(2u, mapping->io, mapping->size);
     clear_offset_table(mapping->ea, mapping->io, mapping->size);
     mapping->active = 0;
     s_io_mapping_count--;
@@ -4155,6 +4218,7 @@ s32 cellGcmUnmapIoAddress(u32 io)
 
     printf("[cellGcmSys] UnmapIoAddress(io=0x%08X)\n", io);
 
+    gcm_push_surface_inval(2u, mapping->io, mapping->size);
     clear_offset_table(mapping->ea, mapping->io, mapping->size);
     mapping->active = 0;
     s_io_mapping_count--;
@@ -4975,6 +5039,7 @@ void cellGcm_syscall_iomap(u32 ea, u32 io, u32 size)
 
 void cellGcm_syscall_iounmap(u32 io, u32 size)
 {
+    gcm_push_surface_inval(2u, io, size);
     u32 page = io >> 20;
     u32 ea = (page < 65536 && s_ea_address_table[page] != 0xFFFF)
              ? ((u32)s_ea_address_table[page] << 20) : 0;
