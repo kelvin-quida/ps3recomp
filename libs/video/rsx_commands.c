@@ -87,6 +87,7 @@ void rsx_state_init(rsx_state* state)
     /* Default depth */
     state->depth_func = 1; /* LESS */
     state->depth_mask = 1;
+    state->zmin_max_control = 0x00000001u; /* clip near/far ON, depth clamp OFF */
 
     /* Default cull */
     state->cull_face = 1; /* BACK */
@@ -765,6 +766,11 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     }
     if (method == NV4097_SET_DEPTH_MASK) {
         state->depth_mask = data ? 1 : 0;
+        state->depth_dirty = 1;
+        return 0;
+    }
+    if (method == NV4097_SET_ZMIN_MAX_CONTROL) {
+        state->zmin_max_control = data;
         state->depth_dirty = 1;
         return 0;
     }

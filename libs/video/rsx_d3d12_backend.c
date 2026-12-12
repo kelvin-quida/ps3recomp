@@ -1174,6 +1174,7 @@ static int init_d3d12(u32 width, u32 height)
             pso_desc.InputLayout.NumElements = 3;
             pso_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
             pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            pso_desc.RasterizerState.DepthClipEnable = TRUE;
             pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
                 D3D12_COLOR_WRITE_ENABLE_ALL;
             pso_desc.SampleMask = UINT_MAX;
@@ -2114,6 +2115,7 @@ static void compile_vp(void)
     pd.InputLayout.pInputElementDescs = il; pd.InputLayout.NumElements = 16;
     pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pd.RasterizerState.DepthClipEnable = TRUE;
     pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     pd.SampleMask = UINT_MAX;
     pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
@@ -2405,6 +2407,10 @@ static u32 rsx_cull_key(const rsx_state* st)
     /* The front face counts with culling off too: two-sided stencil picks its
      * front and back state by it (shadow volumes are drawn unculled). */
     u32 k = st->front_face == 0x0901u ? 4u : 0u;                        /* CCW */
+    /* Bit 3: depth clamp (SET_ZMIN_MAX_CONTROL 0x1D78: clamp on or near/far
+     * clipping off -> DepthClipEnable = FALSE). Default reset 0x1 clips. */
+    if ((st->zmin_max_control & 0xF0u) != 0 || (st->zmin_max_control & 0x0Fu) == 0)
+        k |= 8u;
     if (!st->cull_face_enable) return k;
     k |= 1u;
     if (st->cull_face == 0x0404u || st->cull_face == 0x0408u) k |= 2u;  /* FRONT */
@@ -3170,6 +3176,9 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
       static int _cfl = -1; if (_cfl < 0) _cfl = getenv("CULL_FLIP") ? 1 : 0;
       pd.RasterizerState.FrontCounterClockwise =
           (((cull & 4u) ? 1 : 0) ^ _cfl) ? TRUE : FALSE; }
+    { static int _dc = -1;
+      if (_dc < 0) { const char* e = getenv("PS3RECOMP_DEPTH_CLIP"); _dc = (e && *e && atoi(e) == 0) ? 0 : 1; }
+      pd.RasterizerState.DepthClipEnable = (_dc && !(cull & 8u)) ? TRUE : FALSE; }
     pd.RasterizerState.DepthBias            = depth_bias;
     pd.RasterizerState.SlopeScaledDepthBias = slope_bias;
     pd.RasterizerState.DepthBiasClamp       = 0.0f;

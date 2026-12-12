@@ -217,6 +217,7 @@ extern "C" {
 #define NV4097_SET_DEPTH_BOUNDS_TEST_ENABLE     0x00000380
 #define NV4097_SET_DEPTH_BOUNDS_MIN             0x00000384  /* float */
 #define NV4097_SET_DEPTH_BOUNDS_MAX             0x00000388  /* float */
+#define NV4097_SET_ZMIN_MAX_CONTROL             0x00001D78
 
 /* Culling */
 #define NV4097_SET_CULL_FACE_ENABLE             0x0000183C
@@ -300,6 +301,7 @@ typedef struct rsx_state {
     int depth_test_enable;
     u32 depth_func;
     int depth_mask;
+    u32 zmin_max_control;
     int poly_offset_point, poly_offset_line, poly_offset_fill;
     float poly_offset_factor, poly_offset_bias;
 
