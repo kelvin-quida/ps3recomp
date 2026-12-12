@@ -151,6 +151,7 @@ typedef struct {
      * (wave's debug tiles) position quads with this, not with constants --
      * forcing full-target viewports drew every tile window-sized. */
     u32 vp_x, vp_y, vp_w, vp_h;
+    u32 sc_x, sc_y, sc_w, sc_h; /* guest scissor rect (NV4097_SET_SCISSOR_HORIZONTAL/VERTICAL) */
     /* Ordered clear op (offscreen surfaces only; display clears stay the
      * frame-start backbuffer clear). is_clear records also set is_vp so the
      * legacy replay pass skips them. */
@@ -1849,10 +1850,11 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
                         d, r->rt_off, r->rt_mrt[0], r->rt_mrt[1], r->rt_mrt[2],
                         r->cc[0], r->cc[1], r->cc[2], r->cc[3]);
             else {
-                fprintf(mf, "op%03u DRAW  rt=0x%08X mrt=0x%X/0x%X/0x%X ds=0x%08X rtfmt=0x%X vp=%u,%u,%ux%u fp=0x%08X vs=%d "
+                fprintf(mf, "op%03u DRAW  rt=0x%08X mrt=0x%X/0x%X/0x%X ds=0x%08X rtfmt=0x%X vp=%u,%u,%ux%u sc=%u,%u,%ux%u fp=0x%08X vs=%d "
                             "n=%u cmask=%X blend=%d bk=0x%X t0=0x%08X t1=0x%08X t2=0x%08X t3=0x%08X\n",
                         d, r->rt_off, r->rt_mrt[0], r->rt_mrt[1], r->rt_mrt[2], r->zeta_off, r->rt_fmt,
                         r->vp_x, r->vp_y, r->vp_w, r->vp_h,
+                        r->sc_x, r->sc_y, r->sc_w, r->sc_h,
                         r->fp_addr, r->vs_idx, r->vertex_count, r->cmask, r->blend, r->blend_key,
                         r->tex[0].raw, r->tex[1].raw, r->tex[2].raw, r->tex[3].raw);
                 for (int u = 0; u < 16; u++)
@@ -4256,6 +4258,21 @@ static void rec_zeta(D3D12DrawRecord* dr)
     dr->no_color = st->color_target == 0 && dr->zeta_off != 0;
 }
 
+/* Snapshot the guest viewport and scissor rects into the draw record. */
+static inline void rec_vp_scissor(D3D12DrawRecord* dr)
+{
+    const rsx_state* st = s_d3d.current_rsx_state;
+    if (st) {
+        dr->vp_x = st->viewport_x; dr->vp_y = st->viewport_y;
+        dr->vp_w = st->viewport_w; dr->vp_h = st->viewport_h;
+        dr->sc_x = st->scissor_x;  dr->sc_y = st->scissor_y;
+        dr->sc_w = st->scissor_w;  dr->sc_h = st->scissor_h;
+    } else {
+        dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0;
+        dr->sc_x = dr->sc_y = 0; dr->sc_w = dr->sc_h = 4096;
+    }
+}
+
 /* Which offscreen surface (if any) does the current RSX state render to?
  * Returns 0 for a display buffer (backbuffer), else the surface's RAW RSX
  * offset. RTs are keyed by raw offset -- a texture bound at the same raw
@@ -6289,6 +6306,8 @@ static void render_frame(void)
             u32 cur_sref = 0xFFFFFFFFu;
             u32 cur_cb_slot = 0xFFFFFFFFu, cur_fpcb_slot = 0xFFFFFFFFu;
             int cur_vp_valid = 0;
+            int cur_sc_valid = 0;
+            LONG dsc_l = 0, dsc_t = 0, dsc_r = 0, dsc_b = 0;
             int cur_rt = -1;                       /* target A: -1 = backbuffer */
             int ib_bound = 0;                      /* vp_ib bound for indexed records */
             float vp_last_w = 0, vp_last_h = 0;    /* for DRAWARGS */
@@ -6325,6 +6344,7 @@ static void render_frame(void)
                     cur_pso = NULL; cur_sref = 0xFFFFFFFFu;
                     cur_cb_slot = 0xFFFFFFFFu; cur_fpcb_slot = 0xFFFFFFFFu;
                     cur_vp_valid = 0;
+                    cur_sc_valid = 0;
                     force_rebind = 1;
                 }
                 /* The reduced-viewport passes (this title's reflection, drawn
@@ -6401,6 +6421,8 @@ static void render_frame(void)
                     dvp_x = vp.TopLeftX; dvp_y = vp.TopLeftY;
                     dvp_w = vp.Width;    dvp_h = vp.Height;
                     cur_vp_valid = 1;
+                    dsc_l = sc.left; dsc_t = sc.top; dsc_r = sc.right; dsc_b = sc.bottom;
+                    cur_sc_valid = 1;
                     if (wantz >= 0) {
                         /* A depth surface keeps its contents across passes; the
                          * guest clears it when it wants it cleared. */
@@ -6515,8 +6537,9 @@ static void render_frame(void)
                     cur_sref = want_sref;
                 }
                 if (cur_z >= 0 && (dr->zs_key & (2u | (1u << 5)))) s_d3d.off_ds[cur_z].gen++;
-                /* Per-draw viewport: the guest rect when sane, else the
-                 * full target. Scissor tracks the same rect. */
+                /* Per-draw viewport and scissor: viewport uses the guest rect
+                 * when sane else the full target; scissor intersects that rect
+                 * with NV4097_SET_SCISSOR_HORIZONTAL/VERTICAL. */
                 {
                     float tw = (cur_rt >= 0) ? (float)s_d3d.off_rt[cur_rt].w : (float)s_d3d.width;
                     float th = (cur_rt >= 0) ? (float)s_d3d.off_rt[cur_rt].h : (float)s_d3d.height;
@@ -6535,19 +6558,34 @@ static void render_frame(void)
                     }
                     if (!cur_vp_valid || dvp.TopLeftX != dvp_x || dvp.TopLeftY != dvp_y ||
                         dvp.Width != dvp_w || dvp.Height != dvp_h) {
-                        LONG sl = (LONG)dvp.TopLeftX;
-                        LONG st = (LONG)dvp.TopLeftY;
-                        LONG sr = (LONG)(dvp.TopLeftX + dvp.Width);
-                        LONG sb = (LONG)(dvp.TopLeftY + dvp.Height);
-                        if (sl < 0) sl = 0;
-                        if (st < 0) st = 0;
-                        if (sr > (LONG)tw) sr = (LONG)tw;
-                        if (sb > (LONG)th) sb = (LONG)th;
-                        D3D12_RECT dsc = {sl, st, sr, sb};
                         dvp_x = dvp.TopLeftX; dvp_y = dvp.TopLeftY;
                         dvp_w = dvp.Width;    dvp_h = dvp.Height;
                         cur_vp_valid = 1;
                         s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, &dvp);
+                    }
+                    LONG sl = (LONG)dvp.TopLeftX;
+                    LONG st = (LONG)dvp.TopLeftY;
+                    LONG sr = (LONG)(dvp.TopLeftX + dvp.Width);
+                    LONG sb = (LONG)(dvp.TopLeftY + dvp.Height);
+                    if (sl < 0) sl = 0;
+                    if (st < 0) st = 0;
+                    if (sr < 0) sr = 0;
+                    if (sb < 0) sb = 0;
+                    if (sr > (LONG)tw) sr = (LONG)tw;
+                    if (sb > (LONG)th) sb = (LONG)th;
+                    if ((u64)dr->sc_x > (u64)sl) sl = (dr->sc_x > (u32)sr) ? sr : (LONG)dr->sc_x;
+                    if ((u64)dr->sc_y > (u64)st) st = (dr->sc_y > (u32)sb) ? sb : (LONG)dr->sc_y;
+                    {
+                        u64 sc_r = (u64)dr->sc_x + (u64)dr->sc_w;
+                        u64 sc_b = (u64)dr->sc_y + (u64)dr->sc_h;
+                        if (sc_r < (u64)sr) sr = (LONG)sc_r;
+                        if (sc_b < (u64)sb) sb = (LONG)sc_b;
+                    }
+                    if (sl >= sr || st >= sb) sl = st = sr = sb = 0;
+                    if (!cur_sc_valid || sl != dsc_l || st != dsc_t || sr != dsc_r || sb != dsc_b) {
+                        D3D12_RECT dsc = {sl, st, sr, sb};
+                        dsc_l = sl; dsc_t = st; dsc_r = sr; dsc_b = sb;
+                        cur_sc_valid = 1;
                         s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, &dsc);
                     }
                 }
@@ -8472,6 +8510,10 @@ static int ix_can_continue(u32 first)
     return pv->indexed && s_d3d.merge_first_end == first &&
            pv->fp_addr == (st ? st->shader_program : 0) &&
            pv->begin_epoch == (st ? st->begin_epoch : 0) &&
+           pv->sc_x == (st ? st->scissor_x : 0) &&
+           pv->sc_y == (st ? st->scissor_y : 0) &&
+           pv->sc_w == (st ? st->scissor_w : 4096) &&
+           pv->sc_h == (st ? st->scissor_h : 4096) &&
            pv->ib_first + pv->index_count == s_d3d.vp_ib_offset &&
            pv->vb_byte_offset == s_ix_vbase * VP_VERT_STRIDE &&
            s_d3d.vp_vb_offset == (s_ix_vbase + s_ix_nverts) * VP_VERT_STRIDE;
@@ -9140,12 +9182,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                                 dr->blend, dr->blend_key, 10); } }
                 dr->rt_off = current_rt_off(&dr->rt_w, &dr->rt_h, dr->rt_mrt); rec_zeta(dr);
                 dr->rt_fmt = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_format : 0;
-                if (s_d3d.current_rsx_state) {
-                    dr->vp_x = s_d3d.current_rsx_state->viewport_x;
-                    dr->vp_y = s_d3d.current_rsx_state->viewport_y;
-                    dr->vp_w = s_d3d.current_rsx_state->viewport_w;
-                    dr->vp_h = s_d3d.current_rsx_state->viewport_h;
-                } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; }
+                rec_vp_scissor(dr);
                 dr->cb_slot = s_d3d.draw_count;
                 vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
                 s_d3d.draw_count++;
@@ -9205,12 +9242,15 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
         if (emitted && s_d3d.merge_prev_draw && s_d3d.draw_count > 0 &&
             s_d3d.merge_first_end == first) {
             D3D12DrawRecord* pv = &s_d3d.draws[s_d3d.draw_count - 1];
-            u32 fpnow = s_d3d.current_rsx_state
-                        ? s_d3d.current_rsx_state->shader_program : 0;
+            const rsx_state* _st = s_d3d.current_rsx_state;
+            u32 fpnow = _st ? _st->shader_program : 0;
             if (pv->is_vp && !pv->indexed && pv->topology == RSX_TOPOLOGY_TRIANGLES &&
                 pv->fp_addr == fpnow && primitive == RSX_PRIMITIVE_TRIANGLES &&
-                pv->begin_epoch == (s_d3d.current_rsx_state
-                                    ? s_d3d.current_rsx_state->begin_epoch : 0) &&
+                pv->begin_epoch == (_st ? _st->begin_epoch : 0) &&
+                pv->sc_x == (_st ? _st->scissor_x : 0) &&
+                pv->sc_y == (_st ? _st->scissor_y : 0) &&
+                pv->sc_w == (_st ? _st->scissor_w : 4096) &&
+                pv->sc_h == (_st ? _st->scissor_h : 4096) &&
                 pv->vb_byte_offset + pv->vertex_count * VP_VERT_STRIDE == rec) {
                 pv->vertex_count += emitted;
                 s_d3d.merge_first_end = first + count;
@@ -9272,12 +9312,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
             dr->blend_key = rsx_blend_key(s_d3d.current_rsx_state, dr->blend);
             dr->rt_off = current_rt_off(&dr->rt_w, &dr->rt_h, dr->rt_mrt); rec_zeta(dr);
             dr->rt_fmt = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_format : 0;
-            if (s_d3d.current_rsx_state) {
-                dr->vp_x = s_d3d.current_rsx_state->viewport_x;
-                dr->vp_y = s_d3d.current_rsx_state->viewport_y;
-                dr->vp_w = s_d3d.current_rsx_state->viewport_w;
-                dr->vp_h = s_d3d.current_rsx_state->viewport_h;
-            } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; }
+            rec_vp_scissor(dr);
             dr->cb_slot = s_d3d.draw_count;
                 vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
             s_d3d.draw_count++;
@@ -9570,12 +9605,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
         dr->blend_key = rsx_blend_key(s_d3d.current_rsx_state, dr->blend);
         dr->rt_off = current_rt_off(&dr->rt_w, &dr->rt_h, dr->rt_mrt); rec_zeta(dr);
         dr->rt_fmt = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_format : 0;
-        if (s_d3d.current_rsx_state) {
-            dr->vp_x = s_d3d.current_rsx_state->viewport_x;
-            dr->vp_y = s_d3d.current_rsx_state->viewport_y;
-            dr->vp_w = s_d3d.current_rsx_state->viewport_w;
-            dr->vp_h = s_d3d.current_rsx_state->viewport_h;
-        } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; }
+        rec_vp_scissor(dr);
         dr->cb_slot = s_d3d.draw_count;
                 vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
         s_d3d.draw_count++;
@@ -9716,12 +9746,7 @@ static void d3d12_draw_immediate(void* ud, u32 primitive, const float (*verts)[1
         dr->blend_key = rsx_blend_key(s_d3d.current_rsx_state, dr->blend);
         dr->rt_off = current_rt_off(&dr->rt_w, &dr->rt_h, dr->rt_mrt); rec_zeta(dr);
         dr->rt_fmt = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_format : 0;
-        if (s_d3d.current_rsx_state) {
-            dr->vp_x = s_d3d.current_rsx_state->viewport_x;
-            dr->vp_y = s_d3d.current_rsx_state->viewport_y;
-            dr->vp_w = s_d3d.current_rsx_state->viewport_w;
-            dr->vp_h = s_d3d.current_rsx_state->viewport_h;
-        }
+        rec_vp_scissor(dr);
         dr->cb_slot = s_d3d.draw_count;
         vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
         { static int _imlog = 0;
