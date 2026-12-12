@@ -687,7 +687,10 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
               if (!_first) fprintf(stderr, "[RSX] CLEAR_SURFACE new mask=0x%X color=0x%08X\n",
                                    data, state->color_clear_value); } }
         if (s_backend && s_backend->clear) {
-            float depth = (float)(state->zstencil_clear_value >> 8) / (float)0xFFFFFF;
+            u32 zfmt = (state->surface_format >> 5) & 7u;
+            float depth = (zfmt == 1u)
+                ? (float)(state->zstencil_clear_value & 0xFFFFu) / 65535.0f
+                : (float)(state->zstencil_clear_value >> 8) / (float)0xFFFFFF;
             u8 stencil = state->zstencil_clear_value & 0xFF;
             s_backend->clear(s_backend->userdata, data,
                            state->color_clear_value, depth, stencil);
@@ -716,8 +719,40 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         state->blend_dirty = 1;
         return 0;
     }
+    if (method == NV4097_SET_BLEND_COLOR) {
+        state->blend_color = data;
+        state->blend_dirty = 1;
+        return 0;
+    }
+    if (method == NV4097_SET_BLEND_COLOR2) {
+        state->blend_color2 = data;
+        state->blend_dirty = 1;
+        return 0;
+    }
 
     /* Depth */
+    if (method == NV4097_SET_POLY_OFFSET_POINT_ENABLE) {
+        state->poly_offset_point = data ? 1 : 0;
+        return 0;
+    }
+    if (method == NV4097_SET_POLY_OFFSET_LINE_ENABLE) {
+        state->poly_offset_line = data ? 1 : 0;
+        return 0;
+    }
+    if (method == NV4097_SET_POLY_OFFSET_FILL_ENABLE) {
+        state->poly_offset_fill = data ? 1 : 0;
+        return 0;
+    }
+    if (method == NV4097_SET_POLYGON_OFFSET_SCALE_FACTOR) {
+        float f; memcpy(&f, &data, 4);
+        state->poly_offset_factor = (f == f) ? f : 0.0f;
+        return 0;
+    }
+    if (method == NV4097_SET_POLYGON_OFFSET_BIAS) {
+        float f; memcpy(&f, &data, 4);
+        state->poly_offset_bias = (f == f) ? f : 0.0f;
+        return 0;
+    }
     if (method == NV4097_SET_DEPTH_TEST_ENABLE) {
         state->depth_test_enable = data ? 1 : 0;
         state->depth_dirty = 1;

@@ -45,6 +45,7 @@
 #define FP_SRC_NEGATE       (1u << 17)
 #define FP_SRC0_ABS         (1u << 29) /* in DWORD1 */
 #define FP_SRC1_ABS         (1u << 18) /* in DWORD2 */
+#define FP_SRC2_ABS         (1u << 18) /* in DWORD3 */
 #define FP_BRANCH           (1u << 31) /* DWORD2 bit31: instruction is a branch */
 
 /* ---- Execution-condition / condition-code fields (SRC0 = DWORD1) ---------
@@ -713,6 +714,7 @@ static int rsx_fp_decompile_internal(
     Out o = { out, out_size, 0, 1 };
     out[0] = '\0';
     int uses_pack = 0;   /* a pack or unpack opcode was decoded: the preamble gets its helpers */
+    int uses_rfl = 0;    /* OP_RFL was decoded: the preamble gets _rsx_rfl */
     out_puts(&o,
         "    float4 r[48]; float4 h[48];\n"
         /* Fully initialise both register files: RSX programs routinely read a
@@ -825,7 +827,7 @@ static int rsx_fp_decompile_internal(
         Src s0, s1, s2;
         decode_src(w1, w1 & FP_SRC0_ABS, &s0);
         decode_src(w2, w2 & FP_SRC1_ABS, &s1);
-        decode_src(w3, 0,                &s2);
+        decode_src(w3, !(w2 & FP_BRANCH) && (w3 & FP_SRC2_ABS), &s2);
         if (!(w2 & FP_BRANCH)) {   /* a branch's DWORD2 holds other fields */
             s0.prec = (int)((w2 >> FP_SRC0_PREC_SHIFT) & 7u);
             s1.prec = (int)((w2 >> FP_SRC1_PREC_SHIFT) & 7u);
@@ -990,10 +992,14 @@ static int rsx_fp_decompile_internal(
          * part 4; two independent shader pairs confirmed). */
         case OP_RSQ: snprintf(rhs, sizeof(rhs), "rsqrt(abs((%s).x))", a); break;
         case OP_EX2: snprintf(rhs, sizeof(rhs), "exp2((%s).x)", a); break;
-        case OP_LG2: snprintf(rhs, sizeof(rhs), "log2((%s).x)", a); break;
+        case OP_LG2: snprintf(rhs, sizeof(rhs), "log2(max(abs((%s).x), 1e-10))", a); break;
         case OP_COS: snprintf(rhs, sizeof(rhs), "cos((%s).x)", a); break;
         case OP_SIN: snprintf(rhs, sizeof(rhs), "sin((%s).x)", a); break;
-        case OP_POW: snprintf(rhs, sizeof(rhs), "pow((%s).x, (%s).x)", a, b); break;
+        case OP_POW:
+            snprintf(rhs, sizeof(rhs),
+                     "((%s).x > 0.0 ? pow((%s).x, (%s).x) : ((%s).x == 0.0 ? 1.0 : 0.0))",
+                     a, a, b, b);
+            break;
         case OP_DIV:
             if (ps3_env_once("RSX_FP_SAFE_DIV"))
                 snprintf(rhs, sizeof(rhs), "((%s).x != 0.0 ? (%s) / (%s).x : (float4)0.0)", b, a, b);
@@ -1015,9 +1021,31 @@ static int rsx_fp_decompile_internal(
                      "(abs(%s) > 0.0 ? (%s) / sqrt(abs((%s).x)) : (float4)0.0)",
                      a, a, b);
             break;
+        case OP_DST:
+            snprintf(rhs, sizeof(rhs),
+                     "float4(1.0, (%s).y * (%s).y, (%s).z, (%s).w)", a, b, a, b);
+            break;
+        case OP_LIT:
+            snprintf(rhs, sizeof(rhs),
+                     "float4(1.0, max((%s).x, 0.0), ((%s).x > 0.0 && (%s).y > 0.0 ? pow((%s).y, clamp((%s).w, -128.0, 128.0)) : 0.0), 1.0)",
+                     a, a, a, a, a);
+            break;
         case OP_DP2: snprintf(rhs, sizeof(rhs), "dot((%s).xy, (%s).xy)", a, b); break;
-        case OP_NRM: snprintf(rhs, sizeof(rhs), "float4(normalize((%s).xyz), 1.0)", a); break;
+        case OP_DP2A:
+            snprintf(rhs, sizeof(rhs), "(dot((%s).xy, (%s).xy) + (%s).x)", a, b, c);
+            break;
+        case OP_NRM:
+            snprintf(rhs, sizeof(rhs),
+                     "(dot((%s).xyz, (%s).xyz) > 0.0 ? float4(normalize((%s).xyz), 1.0) : float4(0.0, 0.0, 0.0, 1.0))",
+                     a, a, a);
+            break;
+        case OP_RFL:
+            uses_rfl = 1;
+            snprintf(rhs, sizeof(rhs), "float4(_rsx_rfl((%s).xyz, (%s).xyz), 1.0)", a, b);
+            break;
         case OP_LRP: snprintf(rhs, sizeof(rhs), "lerp((%s), (%s), (%s))", c, b, a); break;
+        case OP_STR: snprintf(rhs, sizeof(rhs), "float4(1.0, 1.0, 1.0, 1.0)"); break;
+        case OP_SFL: snprintf(rhs, sizeof(rhs), "float4(0.0, 0.0, 0.0, 0.0)"); break;
         /* Lighting coefficients: (1, y, y > 0 ? 2^w : 0, 1) (RPCS3
          * FragmentProgramDecompiler, RSX_FP_OPCODE_LIF). */
         case OP_LIF:
@@ -1442,6 +1470,8 @@ static int rsx_fp_decompile_internal(
         "float4 _rsx_up2h(float v) { uint u = asuint(v); return float4(f16tof32(u & 65535u), f16tof32(u >> 16), f16tof32(u & 65535u), f16tof32(u >> 16)); }\n"
         "float4 _rsx_lin2srgb(float4 cl) { cl = saturate(cl); float4 low = cl * 12.92; float4 high = 1.055 * pow(cl, 1.0 / 2.4) - 0.055; return saturate((cl < 0.0031308) ? low : high); }\n"
         "float4 _rsx_srgb2lin(float4 cs) { float4 a = cs / 12.92; float4 b = pow(max(cs + 0.055, 0.0) / 1.055, 2.4); return (cs > 0.04045) ? b : a; }\n");
+    if (uses_rfl) out_puts(&p,
+        "float3 _rsx_rfl(float3 a, float3 b) { float d = dot(a, a); return (d > 0.0) ? (2.0 * dot(a, b) / d * a - b) : -b; }\n");
     if (targets == 1 && !depth_export) {
         out_puts(&p, "float4 main(PSInput input) : SV_TARGET {\n");
     } else {

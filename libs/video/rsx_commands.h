@@ -187,11 +187,17 @@ extern "C" {
 #define NV4097_SET_BLEND_FUNC_DFACTOR           0x00000318
 #define NV4097_SET_BLEND_EQUATION               0x00000320
 #define NV4097_SET_BLEND_COLOR                  0x0000031C
+#define NV4097_SET_BLEND_COLOR2                 0x0000037C
 
 /* Depth / stencil */
+#define NV4097_SET_POLY_OFFSET_POINT_ENABLE     0x00000A60
+#define NV4097_SET_POLY_OFFSET_LINE_ENABLE      0x00000A64
+#define NV4097_SET_POLY_OFFSET_FILL_ENABLE      0x00000A68
 #define NV4097_SET_DEPTH_TEST_ENABLE            0x00000A74
 #define NV4097_SET_DEPTH_FUNC                   0x00000A6C
 #define NV4097_SET_DEPTH_MASK                   0x00000A70
+#define NV4097_SET_POLYGON_OFFSET_SCALE_FACTOR  0x00000A78
+#define NV4097_SET_POLYGON_OFFSET_BIAS          0x00000A7C
 #define NV4097_SET_STENCIL_TEST_ENABLE          0x00000328
 #define NV4097_SET_STENCIL_FUNC                 0x00000330
 #define NV4097_SET_STENCIL_FUNC_REF             0x00000334
@@ -288,11 +294,14 @@ typedef struct rsx_state {
     u32 blend_sfactor, blend_dfactor;
     u32 blend_equation;
     u32 blend_color;
+    u32 blend_color2;
 
     /* Depth */
     int depth_test_enable;
     u32 depth_func;
     int depth_mask;
+    int poly_offset_point, poly_offset_line, poly_offset_fill;
+    float poly_offset_factor, poly_offset_bias;
 
     /* Stencil */
     int stencil_test_enable;
