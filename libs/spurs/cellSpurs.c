@@ -2231,11 +2231,13 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 const int real = spurs_real_admission();
                 u32 idle_req = (!si->is2 && wid < 16u) ? vm_read8(ea + SPURS_WKL_IDLE2 + wid) : 0u;
                 /* Honor cellSpursRequestIdleSpu: while a workload is actively
-                 * running (active > 0) and requested idle SPUs, immediately
-                 * admit additional eligible idle lanes up to
-                 * min(maxcont, ready + idle_req) so multi-SPU job queues
-                 * (e.g. Wws_Job/MeshJobs0) fan out across all SPUs in parallel. */
-                int idle_admit = (idle_req > 0 && si->active[wid] > 0 &&
+                 * running (active > 0) AND still has ready work (ready > 0) and
+                 * requested idle SPUs, immediately admit additional eligible idle
+                 * lanes up to min(maxcont, ready + idle_req) so multi-SPU job
+                 * queues (e.g. Wws_Job/MeshJobs0) fan out across all SPUs in
+                 * parallel. Never admit idle SPUs once ready == 0, or workers
+                 * keep re-entering a finished workload while PPU resets it. */
+                int idle_admit = (ready > 0 && idle_req > 0 && si->active[wid] > 0 &&
                                   si->active[wid] < ready + idle_req);
                 int kicked = (real ? ready > si->active[wid] : ready != 0) ||
                              (signal & wkl_signal_bit(wid)) || flagged || idle_admit;
@@ -2245,6 +2247,11 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 spu_lockline_lock();
                 ready = vm_read8(ea + wkl_ready_off(wid));
                 signal = vm_read16(ea + wkl_signal_off(wid));
+                if (real && !ready && !(signal & wkl_signal_bit(wid)) &&
+                    !(vm_read8(ea + SPURS_WKL_FLAG_RECV) == wid && vm_read32(ea + SPURS_WKL_FLAG_WORD) == 0)) {
+                    ef_line_end(ea);
+                    continue;
+                }
                 if (ready && !real) vm_base[ea + wkl_ready_off(wid)] = (u8)(ready - 1);
                 if (signal & wkl_signal_bit(wid))
                     ef_w16(ea + wkl_signal_off(wid), (u16)(signal & ~wkl_signal_bit(wid)));

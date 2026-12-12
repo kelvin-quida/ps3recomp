@@ -150,16 +150,24 @@ static int fp_instruction_has_constant(u32 w1, u32 w2, u32 w3)
 
 unsigned long long g_rsx_fp_nonfinite_constants = 0;
 
-/* An inline fragment constant is never legitimately non-finite.  A NaN one
- * poisons every pixel the program touches, which on an FP16 HDR target shows
- * up as a saturated white fill rather than as an obviously broken draw.
- * Substitute zero and count it so the underlying bad read stays visible. */
+/* An inline fragment constant may be NaN (which poisons every pixel the program
+ * touches, showing up on an FP16 HDR target as a saturated white fill), or a
+ * legitimate sentinel like FLT_MAX (3.4028235e38f) / +Inf for ray-miss
+ * distances. Zero out NaNs, keep finite floats including FLT_MAX untouched,
+ * and clamp +/-Inf to +/-3.0e38f so distance comparisons hold without Inf*0=NaN. */
 u32 rsx_fp_sanitize_constant_word(u32 w)
 {
     float f;
     memcpy(&f, &w, sizeof f);
-    if (f == f && f <= 3.0e38f && f >= -3.0e38f)
-        return w;
+    if (f == f) {
+        if (f <= 3.4028235e38f && f >= -3.4028235e38f)
+            return w;
+        g_rsx_fp_nonfinite_constants++;
+        float clamped = (f > 0.0f) ? 3.0e38f : -3.0e38f;
+        u32 out;
+        memcpy(&out, &clamped, sizeof out);
+        return out;
+    }
     g_rsx_fp_nonfinite_constants++;
     return 0;
 }

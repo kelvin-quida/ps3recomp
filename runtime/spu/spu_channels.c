@@ -2745,7 +2745,14 @@ void spu_indirect_branch(spu_context* ctx)
               if (s_t && (n <= 4 || (n % 4096) == 0) && s_poll_logs++ < 64)
                   fprintf(stderr, "[spurs-pm] poll #%u (r3=0x%08X) -> continue\n",
                           n, ctx->gpr[3]._u32[0]); }
-            ctx->gpr[3] = spu_make_preferred_u32(0);
+            /* cellSpursKernelSelectWorkload returns word0 = selected wid
+             * (wklCurrentId to keep running this workload), word1 = pollStatus.
+             * Returning 0 told every wid != 0 policy module (e.g. wwsjob
+             * cellSpursModulePollStatus) that it had been preempted on every
+             * single poll! */
+            const uint32_t cur_wid = ((uint32_t)ctx->ls[0x1DC] << 24) | ((uint32_t)ctx->ls[0x1DD] << 16) |
+                                     ((uint32_t)ctx->ls[0x1DE] << 8)  | ctx->ls[0x1DF];
+            ctx->gpr[3] = spu_make_preferred_u32(cur_wid);
             /* The kernel's selection copies the instance's first line into the
              * context's tempArea (LS 0x100) on every call, not only at module
              * entry, and jobs that ran since may have overwritten it. */
