@@ -2175,6 +2175,155 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
     return 0;
 }
 
+/* Lock-free preemption check called from SPURS_PM_SELECT_WORKLOAD_LS.
+ * Returns a candidate workload ID to yield to, or cur_wid to keep running. */
+static uint32_t spurs_select_workload(uint32_t spurs_ea, uint32_t cur_wid, uint32_t spu_num)
+{
+    struct SpursInst* si = spurs_inst_find(spurs_ea);
+    if (!si || !__atomic_load_n(&si->kernel_live, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&si->stopping, __ATOMIC_RELAXED) || spu_num >= 6u)
+        return cur_wid;
+
+    const u32 ea = spurs_ea;
+    const u8 is2 = si->is2;
+    const u32 nwid = is2 ? SPURS_MAX_WID : 16u;
+    const u32 nspus = si->nspus < 6u ? si->nspus : 6u;
+    if (cur_wid >= nwid) return cur_wid;
+
+    const u32 enabled = vm_read32(ea + SPURS_WKL_ENABLED);
+    const u8 cur_prio = vm_read8(ea + wkl_info_off(cur_wid) + 0x18 + spu_num);
+    const u32 cur_ready = vm_read8(ea + wkl_ready_off(cur_wid));
+    const u32 cur_active = __atomic_load_n(&si->active[cur_wid], __ATOMIC_RELAXED);
+    const u8 flag_recv = vm_read8(ea + SPURS_WKL_FLAG_RECV);
+    const u32 flag_word = vm_read32(ea + SPURS_WKL_FLAG_WORD);
+
+    u32 best_wid = cur_wid;
+    u8 best_prio = 0xFFu;
+    for (u32 wid = 0; wid < nwid; wid++) {
+        if (wid == cur_wid) continue;
+        if (!(enabled & (0x80000000u >> wid))) continue;
+        if (vm_read8(ea + wkl_state_off(wid)) != 2) continue;
+        if (!__atomic_load_n(&s_workloads[wid].in_use, __ATOMIC_RELAXED) ||
+            __atomic_load_n(&s_workloads[wid].spurs_ea, __ATOMIC_RELAXED) != ea)
+            continue;
+        if (!__atomic_load_n(&s_wkl_pm[wid].fn, __ATOMIC_RELAXED)) continue;
+
+        const u8 prio = vm_read8(ea + wkl_info_off(wid) + 0x18 + spu_num);
+        if (!prio) continue;
+
+        const u32 maxcont = wkl_count_get(ea, SPURS_WKL_MAXCONT, wid, is2);
+        const u32 act = __atomic_load_n(&si->active[wid], __ATOMIC_RELAXED);
+        if (!maxcont || act >= maxcont) continue;
+
+        const u32 ready = vm_read8(ea + wkl_ready_off(wid));
+        const u32 signal = vm_read16(ea + wkl_signal_off(wid));
+        const int flagged = (flag_recv == wid && flag_word == 0);
+        if (!((ready > act) || ((signal & wkl_signal_bit(wid)) != 0) || flagged))
+            continue;
+
+        /* Let the coordinator pick up an already-free eligible SPU before
+         * preempting cur_wid, unless cur_wid has priority 0 on this SPU. */
+        if (cur_prio != 0) {
+            int other_free = 0;
+            for (u32 sn = 0; sn < nspus; sn++) {
+                if (!__atomic_load_n(&si->slots[sn].busy, __ATOMIC_RELAXED) &&
+                    vm_read8(ea + wkl_info_off(wid) + 0x18 + sn) != 0) {
+                    other_free = 1;
+                    break;
+                }
+            }
+            if (other_free) continue;
+        }
+
+        const int preempt =
+            (cur_prio == 0 || prio < cur_prio) ||
+            (cur_active > cur_ready) ||
+            (act == 0 && prio == cur_prio);
+        if (!preempt) continue;
+
+        if (best_wid == cur_wid || prio < best_prio) {
+            best_wid = wid;
+            best_prio = prio;
+        }
+    }
+    return best_wid;
+}
+
+void cellSpurs_diag_dump(const char* why, uint32_t getoff, uint32_t put)
+{
+    int any = 0;
+    for (int i = 0; i < MAX_SPURS_INST; i++) {
+        struct SpursInst* si = &s_inst[i];
+        const u32 ea = __atomic_load_n(&si->ea, __ATOMIC_ACQUIRE);
+        if (!ea || !__atomic_load_n(&si->kernel_live, __ATOMIC_ACQUIRE)) continue;
+        any = 1;
+        const u8 is2 = si->is2;
+        const u32 nwid = is2 ? SPURS_MAX_WID : 16u;
+        const u32 nspus = si->nspus < 6u ? si->nspus : 6u;
+        const u32 enabled = vm_read32(ea + SPURS_WKL_ENABLED);
+        const u8 flag_recv = vm_read8(ea + SPURS_WKL_FLAG_RECV);
+        const u32 flag_word = vm_read32(ea + SPURS_WKL_FLAG_WORD);
+        u32 busy_mask = 0;
+        for (u32 sn = 0; sn < nspus; sn++) {
+            if (__atomic_load_n(&si->slots[sn].busy, __ATOMIC_RELAXED))
+                busy_mask |= (1u << sn);
+        }
+        fprintf(stderr,
+                "[cellSpurs] diag (%s get=0x%08X put=0x%08X) inst[%d] ea=0x%08X "
+                "nspus=%u is2=%u enabled=0x%08X busy=0x%02X flag_recv=0x%02X flag_word=0x%08X\n",
+                why ? why : "?", getoff, put, i, ea, nspus, (unsigned)is2,
+                enabled, busy_mask, (unsigned)flag_recv, flag_word);
+        for (u32 wid = 0; wid < nwid; wid++) {
+            if (!__atomic_load_n(&s_workloads[wid].in_use, __ATOMIC_RELAXED) ||
+                __atomic_load_n(&s_workloads[wid].spurs_ea, __ATOMIC_RELAXED) != ea)
+                continue;
+            const u8 state = vm_read8(ea + wkl_state_off(wid));
+            const u32 active = __atomic_load_n(&si->active[wid], __ATOMIC_RELAXED);
+            const u32 ready = vm_read8(ea + wkl_ready_off(wid));
+            const u32 idle_req = (!is2 && wid < 16u) ? vm_read8(ea + SPURS_WKL_IDLE2 + wid) : 0u;
+            const u32 curcont = wkl_count_get(ea, SPURS_WKL_CURCONT, wid, is2);
+            const u32 maxcont = wkl_count_get(ea, SPURS_WKL_MAXCONT, wid, is2);
+            const u16 sig = vm_read16(ea + wkl_signal_off(wid));
+            const int has_pm = __atomic_load_n(&s_wkl_pm[wid].fn, __ATOMIC_RELAXED) != NULL;
+            const u64 data = vm_read64(ea + wkl_info_off(wid) + 8);
+            const u32 qea = (u32)data;
+            char prios[32];
+            size_t pos = 0;
+            for (u32 sn = 0; sn < nspus && pos + 4 < sizeof(prios); sn++) {
+                const u8 p = vm_read8(ea + wkl_info_off(wid) + 0x18 + sn);
+                int w = snprintf(prios + pos, sizeof(prios) - pos, "%s%u", sn ? "," : "", (unsigned)p);
+                if (w > 0) pos += (size_t)w;
+            }
+            if (!nspus) prios[0] = '\0';
+            fprintf(stderr,
+                    "[cellSpurs]   wid=%2u en=%u st=%u active=%u ready=%u idle_req=%u "
+                    "cont=%u/%u sig=0x%04X pm=%d data=0x%08X prio=[%s]\n",
+                    wid, (enabled & (0x80000000u >> wid)) ? 1u : 0u, (unsigned)state,
+                    active, ready, idle_req, curcont, maxcont, (unsigned)sig, has_pm, qea, prios);
+            if (qea >= 0x10000u && (qea & 3u) == 0 && spurs_guest_range_valid(qea, 0x80u)) {
+                fprintf(stderr,
+                        "[cellSpurs]     hdr@0x%08X: [0..C]=%08X %08X %08X %08X "
+                        "[30..3C]=%08X %08X %08X %08X "
+                        "[40..5C]=%08X %08X %08X %08X %08X %08X %08X %08X\n",
+                        qea,
+                        vm_read32(qea + 0x00), vm_read32(qea + 0x04),
+                        vm_read32(qea + 0x08), vm_read32(qea + 0x0C),
+                        vm_read32(qea + 0x30), vm_read32(qea + 0x34),
+                        vm_read32(qea + 0x38), vm_read32(qea + 0x3C),
+                        vm_read32(qea + 0x40), vm_read32(qea + 0x44),
+                        vm_read32(qea + 0x48), vm_read32(qea + 0x4C),
+                        vm_read32(qea + 0x50), vm_read32(qea + 0x54),
+                        vm_read32(qea + 0x58), vm_read32(qea + 0x5C));
+            }
+        }
+    }
+    if (!any) {
+        fprintf(stderr, "[cellSpurs] diag (%s get=0x%08X put=0x%08X) no live SPURS instances\n",
+                why ? why : "?", getoff, put);
+    }
+    fflush(stderr);
+}
+
 static DWORD WINAPI spurs_kernel_thread(LPVOID p)
 {
     struct SpursInst* si = (struct SpursInst*)p;
@@ -2209,56 +2358,83 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
             struct SpursPmSlot* slot = &si->slots[sn];
             if (slot->busy) continue;
             const u32 nwid = si->is2 ? SPURS_MAX_WID : 16u;
-            for (u32 checked = 0; checked < nwid; checked++) {
-                u32 wid = si->cursor % nwid;
-                si->cursor = (wid + 1) % nwid;
-                if (!(enabled & (0x80000000u >> wid)) ||
-                    vm_read8(ea + wkl_state_off(wid)) != 2 ||
-                    !s_workloads[wid].in_use || s_workloads[wid].spurs_ea != ea)
-                    continue;
-                if (!vm_read8(ea + wkl_info_off(wid) + 0x18 + sn))
-                    continue; /* priority zero makes this physical lane ineligible */
-                u32 maxcont = wkl_count_get(ea, SPURS_WKL_MAXCONT, wid, si->is2);
-                if (!maxcont || si->active[wid] >= maxcont) continue;
-                WklPm* pm = spurs_resolve_pm(wid);
-                if (!pm) continue;
-                u32 signal = vm_read16(ea + wkl_signal_off(wid));
-                u32 ready = vm_read8(ea + wkl_ready_off(wid));
-                /* The workload flag: the PPU stores 0 into it to make the
-                 * receiver workload ready (cellSpursGetWorkloadFlag). */
-                int flagged = vm_read8(ea + SPURS_WKL_FLAG_RECV) == wid &&
-                              vm_read32(ea + SPURS_WKL_FLAG_WORD) == 0;
-                const int real = spurs_real_admission();
-                u32 idle_req = (!si->is2 && wid < 16u) ? vm_read8(ea + SPURS_WKL_IDLE2 + wid) : 0u;
-                /* Honor cellSpursRequestIdleSpu: while a workload is actively
-                 * running (active > 0) AND still has ready work (ready > 0) and
-                 * requested idle SPUs, immediately admit additional eligible idle
-                 * lanes up to min(maxcont, ready + idle_req) so multi-SPU job
-                 * queues (e.g. Wws_Job/MeshJobs0) fan out across all SPUs in
-                 * parallel. Never admit idle SPUs once ready == 0, or workers
-                 * keep re-entering a finished workload while PPU resets it. */
-                int idle_admit = (ready > 0 && idle_req > 0 && si->active[wid] > 0 &&
-                                  si->active[wid] < ready + idle_req);
-                int kicked = (real ? ready > si->active[wid] : ready != 0) ||
-                             (signal & wkl_signal_bit(wid)) || flagged || idle_admit;
-                if (kicked) si->idle[wid] = 0;
-                if (!kicked && (kick_pass || real || (si->pass_no & ((1u << si->idle[wid]) - 1))))
-                    continue;
+            const int real = spurs_real_admission();
+            const u8 flag_recv = vm_read8(ea + SPURS_WKL_FLAG_RECV);
+            const u32 flag_word = vm_read32(ea + SPURS_WKL_FLAG_WORD);
+            u32 rejected_mask = 0;
+            for (;;) {
+                int best_tier = 3;
+                u8 best_prio = 0xFFu;
+                u32 best_wid = nwid;
+                WklPm* best_pm = NULL;
+
+                for (u32 checked = 0; checked < nwid; checked++) {
+                    u32 wid = (si->cursor + checked) % nwid;
+                    if (rejected_mask & (1u << wid)) continue;
+                    if (!(enabled & (0x80000000u >> wid)) ||
+                        vm_read8(ea + wkl_state_off(wid)) != 2 ||
+                        !s_workloads[wid].in_use || s_workloads[wid].spurs_ea != ea)
+                        continue;
+                    u8 prio = vm_read8(ea + wkl_info_off(wid) + 0x18 + sn);
+                    if (!prio)
+                        continue; /* priority zero makes this physical lane ineligible */
+                    u32 maxcont = wkl_count_get(ea, SPURS_WKL_MAXCONT, wid, si->is2);
+                    if (!maxcont || si->active[wid] >= maxcont) continue;
+                    WklPm* pm = spurs_resolve_pm(wid);
+                    if (!pm) continue;
+
+                    u32 signal = vm_read16(ea + wkl_signal_off(wid));
+                    u32 ready = vm_read8(ea + wkl_ready_off(wid));
+                    /* The workload flag: the PPU stores 0 into it to make the
+                     * receiver workload ready (cellSpursGetWorkloadFlag). */
+                    int flagged = (flag_recv == wid && flag_word == 0);
+                    u32 idle_req = (!si->is2 && wid < 16u) ? vm_read8(ea + SPURS_WKL_IDLE2 + wid) : 0u;
+                    /* Honor cellSpursRequestIdleSpu: while a workload is actively
+                     * running (active > 0) AND still has ready work (ready > 0) and
+                     * requested idle SPUs, immediately admit additional eligible idle
+                     * lanes up to min(maxcont, ready + idle_req) so multi-SPU job
+                     * queues (e.g. Wws_Job/MeshJobs0) fan out across all SPUs in
+                     * parallel. Never admit idle SPUs once ready == 0, or workers
+                     * keep re-entering a finished workload while PPU resets it. */
+                    int demand = (real ? ready > si->active[wid] : ready != 0) ||
+                                 ((signal & wkl_signal_bit(wid)) != 0) || flagged;
+                    int idle_admit = (ready > 0 && idle_req > 0 && si->active[wid] > 0 &&
+                                      si->active[wid] < ready + idle_req);
+
+                    int tier;
+                    if (demand) tier = 0;
+                    else if (idle_admit) tier = 1;
+                    else if (!kick_pass && !real && !(si->pass_no & ((1u << si->idle[wid]) - 1))) tier = 2;
+                    else continue;
+
+                    if (tier < best_tier || (tier == best_tier && prio < best_prio)) {
+                        best_tier = tier;
+                        best_prio = prio;
+                        best_wid = wid;
+                        best_pm = pm;
+                    }
+                }
+                if (best_wid >= nwid) break;
+
+                u32 wid = best_wid;
                 spu_lockline_lock();
-                ready = vm_read8(ea + wkl_ready_off(wid));
-                signal = vm_read16(ea + wkl_signal_off(wid));
+                u32 ready = vm_read8(ea + wkl_ready_off(wid));
+                u32 signal = vm_read16(ea + wkl_signal_off(wid));
                 if (real && !ready && !(signal & wkl_signal_bit(wid)) &&
                     !(vm_read8(ea + SPURS_WKL_FLAG_RECV) == wid && vm_read32(ea + SPURS_WKL_FLAG_WORD) == 0)) {
                     ef_line_end(ea);
+                    rejected_mask |= (1u << wid);
                     continue;
                 }
+                si->cursor = (wid + 1) % nwid;
+                if (best_tier <= 1) si->idle[wid] = 0;
                 if (ready && !real) vm_base[ea + wkl_ready_off(wid)] = (u8)(ready - 1);
                 if (signal & wkl_signal_bit(wid))
                     ef_w16(ea + wkl_signal_off(wid), (u16)(signal & ~wkl_signal_bit(wid)));
                 if (vm_read8(ea + SPURS_WKL_FLAG_RECV) == wid)
                     ef_w32(ea + SPURS_WKL_FLAG_WORD, 0xFFFFFFFFu);
                 ef_line_end(ea);
-                slot->fn = pm->fn; slot->image_id = pm->image_id;
+                slot->fn = best_pm->fn; slot->image_id = best_pm->image_id;
                 slot->pm = vm_base + (u32)(uintptr_t)s_workloads[wid].pm;
                 slot->pm_size = s_workloads[wid].sizePm;
                 slot->data = vm_read64(ea + wkl_info_off(wid) + 8);
@@ -2284,7 +2460,9 @@ static s32 spurs_scheduler_start(struct SpursInst* si)
     si->stopping = 0; si->cursor = si->pass_no = 0;
     __atomic_store_n(&si->kick, 0, __ATOMIC_RELAXED);
     { extern void (*g_spu_line_commit_hook)(uint32_t);
+      extern uint32_t (*g_spurs_select_workload_hook)(uint32_t, uint32_t, uint32_t);
       g_spu_line_commit_hook = spurs_commit_hook;
+      g_spurs_select_workload_hook = spurs_select_workload;
       g_rsx_main_release_hook = spurs_line_committed; }
     memset(si->active, 0, sizeof(si->active));
     memset(si->idle, 0, sizeof(si->idle));

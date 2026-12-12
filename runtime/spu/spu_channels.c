@@ -91,6 +91,9 @@ static uint64_t spu_host_ns(void)
  * released. cellSpurs sets it so a PPU blocked in cellSpursEventFlagWait wakes
  * when a task sets the flag, instead of on its next 2 ms poll. */
 void (*g_spu_line_commit_hook)(uint32_t line) = 0;
+/* Called from SPURS_PM_SELECT_WORKLOAD_LS to query whether another SPURS
+ * workload needs this SPU (real preemption instead of always continuing). */
+uint32_t (*g_spurs_select_workload_hook)(uint32_t spurs_ea, uint32_t cur_wid, uint32_t spu_num) = 0;
 /* spu_workload.c: wakes tasks parked in WAIT_SIGNAL on that line's taskset. */
 void spu_taskset_line_committed(uint32_t line);
 /* SPU_LS_WATCH=0x1BE80[,0x927D80...]: watch up to 4 16-byte LS lines (reads
@@ -727,8 +730,16 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         /* A registered holder re-reading an already marked line -- every
          * policy-module poll -- publishes its reservation and copies without
          * the lock; any write the copy misses ends that reservation (see
-         * spu_coh_reserve_fast). Anything else takes the lock as before. */
-        const int llar_fast = spu_coh_reserve_fast(ctx, ea);
+         * spu_coh_reserve_fast). Anything else takes the lock as before.
+         * PS3RECOMP_SPU_LOCKED_LLAR=1 forces the locked path so multi-SPU
+         * 128-byte line reads (e.g. Wws_Job queue headers) never tear against
+         * concurrent PUTLLC writes. */
+        static int s_locked_llar = -1;
+        if (s_locked_llar < 0) {
+            const char* e = getenv("PS3RECOMP_SPU_LOCKED_LLAR");
+            s_locked_llar = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+        }
+        const int llar_fast = s_locked_llar ? 0 : spu_coh_reserve_fast(ctx, ea);
         if (!llar_fast) {
             spu_lockline_lock();
             /* Tell the PPU store paths this line is live, so a store into it goes
@@ -2749,16 +2760,21 @@ void spu_indirect_branch(spu_context* ctx)
              * (wklCurrentId to keep running this workload), word1 = pollStatus.
              * Returning 0 told every wid != 0 policy module (e.g. wwsjob
              * cellSpursModulePollStatus) that it had been preempted on every
-             * single poll! */
+             * single poll! Query cellSpurs to allow real preemption when a
+             * higher-priority or starved workload needs this SPU. */
+            const uint32_t sp = ((uint32_t)ctx->ls[0x1C4] << 24) | ((uint32_t)ctx->ls[0x1C5] << 16) |
+                                ((uint32_t)ctx->ls[0x1C6] << 8)  | ctx->ls[0x1C7];
+            const uint32_t spu_num = ((uint32_t)ctx->ls[0x1C8] << 24) | ((uint32_t)ctx->ls[0x1C9] << 16) |
+                                     ((uint32_t)ctx->ls[0x1CA] << 8)  | ctx->ls[0x1CB];
             const uint32_t cur_wid = ((uint32_t)ctx->ls[0x1DC] << 24) | ((uint32_t)ctx->ls[0x1DD] << 16) |
                                      ((uint32_t)ctx->ls[0x1DE] << 8)  | ctx->ls[0x1DF];
-            ctx->gpr[3] = spu_make_preferred_u32(cur_wid);
+            const uint32_t sel_wid = (g_spurs_select_workload_hook && sp)
+                ? g_spurs_select_workload_hook(sp, cur_wid, spu_num) : cur_wid;
+            ctx->gpr[3] = spu_make_preferred_u32(sel_wid);
             /* The kernel's selection copies the instance's first line into the
              * context's tempArea (LS 0x100) on every call, not only at module
              * entry, and jobs that ran since may have overwritten it. */
-            { const uint32_t sp = ((uint32_t)ctx->ls[0x1C4] << 24) | ((uint32_t)ctx->ls[0x1C5] << 16) |
-                                  ((uint32_t)ctx->ls[0x1C6] << 8) | ctx->ls[0x1C7];
-              if (sp) memcpy(ctx->ls + 0x100, vm_base + sp, 0x80); }
+            if (sp) memcpy(ctx->ls + 0x100, vm_base + sp, 0x80);
             ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
             return;
         }

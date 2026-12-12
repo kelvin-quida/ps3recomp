@@ -1908,12 +1908,16 @@ static u32 gcm_spu_block_for_put(u32 put)
  *
  * Dropping DRAWS on a resync is survivable: a frame is lost. Dropping a FENCE
  * is not, it deadlocks the title. Sweep the skipped range first. */
+void (*g_gcm_resync_diag_hook)(const char* why, uint32_t getoff, uint32_t put) = 0;
+
 static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
 {
     static int n = 0;
-    if (PS3_LOG_FIRST(n, 8))
+    if (PS3_LOG_FIRST(n, 8)) {
         fprintf(stderr, "[cellGcmSys] FIFO resync (%s) 0x%08X -> put 0x%08X\n",
                 why, *getoff, put);
+        if (g_gcm_resync_diag_hook) g_gcm_resync_diag_hook(why, *getoff, put);
+    }
     /* If an SPU DMA'd a pushbuffer that ends just short of `put`, that is the
      * stream the RSX is being pointed at -- land at its START and walk it,
      * instead of landing on `put` and skipping it. Resyncing to `put` keeps the
@@ -1957,7 +1961,7 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
          * skipped it left the title waiting for the rest of the run. Draws in
          * the range are still lost. */
         static rsx_state s_resync_state;   /* the sync methods do not touch it */
-        unsigned labels = 0;
+        unsigned labels = 0, usercmds = 0;
         for (u32 io = from; io + 4 <= land; ) {
             const u32 ea = gcm_io2ea(io); if (!ea) break;
             const u32 w = vm_read32(ea), type = w >> 29;
@@ -1974,6 +1978,24 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
             for (u32 i = 0; i < count; i++) {
                 const u32 dea = gcm_io2ea(io + 4 + i * 4); if (!dea) break;
                 const u32 m = (type == 0) ? method + i * 4 : method, v = vm_read32(dea);
+                const u32 mfull = (subch << 13) | m;
+                if (subch == 7 && m == 0x0B00u) {
+                    extern void rsx_raise_user_cmd(u32 arg);
+                    rsx_raise_user_cmd(v);
+                    if (s_user_handler_opd) cellGcmQueueUserCommand(v);
+                    usercmds++;
+                    continue;
+                }
+                if (mfull == 0xEB04u) {
+                    cellGcmQueueUserCommand(v);
+                    usercmds++;
+                    continue;
+                }
+                if (mfull == 0xE920u || mfull == 0xE924u) {
+                    extern s32 cellGcmSetFlipCommand(u32 bufferId);
+                    cellGcmSetFlipCommand(v & 7u);
+                    continue;
+                }
                 if (subch != 0) continue;
                 if (m == 0x64u) s_sema_offset = v;
                 else if (m == 0x6Cu) {
@@ -1987,10 +2009,12 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
             }
             io += 4 + count * 4;
         }
-        if (rescued || labels) { static int m = 0; if (PS3_LOG_FIRST(m, 8))
-            fprintf(stderr, "[cellGcmSys] resync rescued %u fence(s) and %u label"
-                    " write(s) from 0x%08X..0x%08X\n", rescued, labels, from, land); }
+        if (rescued || labels || usercmds) { static int m = 0; if (PS3_LOG_FIRST(m, 8))
+            fprintf(stderr, "[cellGcmSys] resync rescued %u fence(s), %u label"
+                    " write(s), and %u usercmd(s) from 0x%08X..0x%08X\n",
+                    rescued, labels, usercmds, from, land); }
     }
+    s_fifo_calloff = 0;
     *getoff = land;
 }
 
@@ -2009,7 +2033,7 @@ static void gcm_fifo_dump_around(u32 getoff)
         fprintf(stderr, "[FIFOSTEP] io=%08X w=%08X  type=%u method=0x%04X count=%u\n",
                 s_tr_off[k], w, w >> 29, w & 0x1FFCu, (w >> 18) & 0x7FFu);
     }
-    for (int k = -20; k <= 2; k++) {
+    for (int k = -16; k <= 16; k++) {
         u32 io = getoff + (u32)(k * 4);
         u32 ea = gcm_io2ea(io);
         if (!ea) continue;
