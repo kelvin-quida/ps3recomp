@@ -8264,6 +8264,13 @@ static void render_frame(void)
                         spu_busy, spu_runs, spu_iw,
                         llar_calls / 1000ull, llar_cont / 1000ull, llar_sleeps, llar_wait,
                         proc_cpu, proc_cpu / fr, rsx_cpu, 10);
+                {
+                    extern volatile int g_spu_edge_probe_enabled;
+                    extern void spu_edge_probe_report_window(u32 frames, double wall_s, double spu_busy_s);
+                    if (g_spu_edge_probe_enabled) {
+                        spu_edge_probe_report_window(g_flips_done, fr, spu_busy);
+                    }
+                }
             }
 
             s_perf_frame = 0.0; s_perf_tex = 0.0; s_perf_vtx = 0.0; s_perf_rf = 0.0;
@@ -8273,6 +8280,12 @@ static void render_frame(void)
             s_perf_sc_hit = 0; s_perf_sc_miss = 0; s_perf_sc_prom = 0;
             s_perf_gf_draws = 0; s_perf_gf_fb = 0; s_perf_gf_bytes = 0;
             s_perf_cb = 0.0; s_perf_key = 0.0; s_perf_cb_cp = 0; s_perf_fpcb_cp = 0;
+        }
+    } else {
+        extern volatile int g_spu_edge_probe_enabled;
+        extern void spu_edge_probe_on_flip(void);
+        if (g_spu_edge_probe_enabled) {
+            spu_edge_probe_on_flip();
         }
     }
     { static int dt = -1;

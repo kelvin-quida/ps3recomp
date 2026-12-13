@@ -7,6 +7,7 @@
  * place -- later milestones only replace the bodies. */
 #include "spu_context.h"
 #include "spu_lockstep.h"
+#include "spu_edge_probe.h"
 #include <setjmp.h>
 /* setjmp/longjmp also save and restore the signal mask on POSIX: one
  * sigprocmask system call per halt, stack reset or task resume. These frames
@@ -570,6 +571,9 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
             if (*tramp == spu_indirect_branch &&
                 (ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
                 *tramp = 0;
+                if (__builtin_expect(g_spu_edge_probe_enabled, 0)) {
+                    spu_edge_probe_on_drain_return(ctx, return_pc);
+                }
                 SPU_DRAIN_POP_IRQ();
                 return;
             }
@@ -591,6 +595,9 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
                     if (SPU_SETJMP(f.env) == 0) {
                         extern void spu_jmp_no_unwind(void*);   /* spu_channels.c */
                         spu_jmp_no_unwind(f.env);
+                        if (__builtin_expect(g_spu_edge_probe_enabled, 0)) {
+                            spu_edge_probe_on_irq(ctx);
+                        }
                         vf(ctx);
                     } else {
                         /* iret fired deeper: registers restored, pc = srr0 */
@@ -605,6 +612,9 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
             fn(ctx);
         }
         if ((ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
+            if (__builtin_expect(g_spu_edge_probe_enabled, 0)) {
+                spu_edge_probe_on_drain_return(ctx, return_pc);
+            }
             SPU_DRAIN_POP_IRQ();
             return;
         }

@@ -260,6 +260,301 @@ def _dest_reg(insn) -> int:
     return insn.raw & 0x7F
 
 
+# ---------------------------------------------------------------------------
+# Opcode tables (shared by register read/write analysis and _translate)
+# ---------------------------------------------------------------------------
+
+_RR_BIN = {
+    "a": "spu_a", "sf": "spu_sf", "ah": "spu_ah", "sfh": "spu_sfh",
+    "and": "spu_and", "or": "spu_or", "xor": "spu_xor",
+    "nand": "spu_nand", "nor": "spu_nor", "andc": "spu_andc", "orc": "spu_orc",
+    "ceq": "spu_ceq", "ceqh": "spu_ceqh", "ceqb": "spu_ceqb",
+    "cgt": "spu_cgt", "cgth": "spu_cgth", "cgtb": "spu_cgtb",
+    "clgt": "spu_clgt", "clgth": "spu_clgth", "clgtb": "spu_clgtb",
+    "mpy": "spu_mpy", "mpyu": "spu_mpyu",
+    "mpyh": "spu_mpyh", "mpyhh": "spu_mpyhh", "mpys": "spu_mpys",
+    "fa": "spu_fa", "fs": "spu_fs", "fm": "spu_fm",
+    "fi": "spu_fi",   # floating interpolate (reciprocal refine)
+    "fceq": "spu_fceq", "fcgt": "spu_fcgt",
+    "fcmeq": "spu_fcmeq", "fcmgt": "spu_fcmgt",
+    # double-precision (2 doubles/reg); the double compares are above (invalid)
+    "dfa": "spu_dfa", "dfs": "spu_dfs", "dfm": "spu_dfm",
+    "mpyhhu": "spu_mpyhhu",
+    "eqv": "spu_eqv", "absdb": "spu_absdb", "avgb": "spu_avgb",
+    "cg": "spu_cg", "bg": "spu_bg",
+    "sumb": "spu_sumb",
+    # Phase 2: register-variable shifts/rotates
+    "shl": "spu_shl", "shlh": "spu_shlh",
+    "rot": "spu_rot", "roth": "spu_roth",
+    "shlqbi": "spu_shlqbi",  "rotqbi": "spu_rotqbi",
+    "shlqby": "spu_shlqby",  "rotqby": "spu_rotqby",
+    "shlqbybi": "spu_shlqbybi", "rotqbybi": "spu_rotqbybi",
+    # Phase 3: rotate-and-mask (register-variable)
+    "rotm": "spu_rotm", "rotma": "spu_rotma",
+    "rothm": "spu_rothm", "rotmah": "spu_rothma",
+    "rotqmbi": "spu_rotqmbi", "rotqmby": "spu_rotqmby",
+    "rotqmbybi": "spu_rotqmbybi",
+    # Phase 3: indexed constant generators (insertion masks)
+    "cbx": "spu_cbx", "chx": "spu_chx",
+    "cwx": "spu_cwx", "cdx": "spu_cdx",
+}
+
+_RR_UN = {
+    "clz": "spu_clz", "cntb": "spu_cntb",
+    "fscrrd": "spu_fscrrd",
+    "gb": "spu_gb", "gbh": "spu_gbh", "gbb": "spu_gbb",
+    "fesd": "spu_fesd", "frds": "spu_frds",
+    "frsqest": "spu_frsqest", "frest": "spu_frest",
+    # Phase 3
+    "xsbh": "spu_xsbh", "xshw": "spu_xshw", "xswd": "spu_xswd",
+    "orx": "spu_orx",
+    "fsm": "spu_fsm", "fsmh": "spu_fsmh", "fsmb": "spu_fsmb",
+    "mfspr": "spu_mfspr",
+}
+
+_RI_IMM = {
+    "ai": "spu_ai", "ahi": "spu_ahi", "sfi": "spu_sfi", "sfhi": "spu_sfhi",
+    "andi": "spu_andi", "ori": "spu_ori", "xori": "spu_xori",
+    "ceqi": "spu_ceqi", "cgti": "spu_cgti", "clgti": "spu_clgti",
+    "ceqbi": "spu_ceqbi", "ceqhi": "spu_ceqhi",
+    "clgtbi": "spu_clgtbi", "clgthi": "spu_clgthi",
+    "cgthi": "spu_cgthi", "cgtbi": "spu_cgtbi",
+    "mpyi": "spu_mpyi", "mpyui": "spu_mpyui",
+    # Phase 3: halfword/byte immediate logic
+    "andhi": "spu_andhi", "andbi": "spu_andbi",
+    "orhi":  "spu_orhi",  "orbi":  "spu_orbi",
+    "xorhi": "spu_xorhi", "xorbi": "spu_xorbi",
+    # RI8 float<->int conversions with scale (i8 in ops[2])
+    "cflts": "spu_cflts", "cfltu": "spu_cfltu",
+    "csflt": "spu_csflt", "cuflt": "spu_cuflt",
+}
+
+_SH_IMM = {
+    "shli": "spu_shli", "shlhi": "spu_shlhi",
+    "roti": "spu_roti", "rothi": "spu_rothi",
+    "rotmi": "spu_rotmi", "rotmai": "spu_rotmai", "rotmhi": "spu_rotmhi",
+    "rotmahi": "spu_rotmahi",
+    "shlqbyi": "spu_shlqbyi", "rotqbyi": "spu_rotqbyi",
+    "shlqbii": "spu_shlqbii", "rotqbii": "spu_rotqbii",
+    # Phase 3: rotate-and-mask immediate + d-form constant generators
+    "rothmi": "spu_rothmi",
+    "rotqmbii": "spu_rotqmbii", "rotqmbyi": "spu_rotqmbyi",
+    "cbd": "spu_cbd", "chd": "spu_chd",
+    "cwd": "spu_cwd", "cdd": "spu_cdd",
+}
+
+_RMW_DEST_OPS = {
+    "iohl", "addx", "bgx", "sfx", "cgx",
+    "dfma", "dfms", "dfnms", "dfnma", "mpyhha", "mpyhhau",
+}
+
+_WRITE_ONLY_OPS = (
+    set(_RR_BIN) | set(_RR_UN) | set(_RI_IMM) | set(_SH_IMM) | _RRR_DEST_OPS
+    | {"il", "ila", "ilh", "ilhu", "fsmbi", "lqd", "lqa", "lqr", "lqx", "rdch", "rchcnt"}
+)
+
+_NO_WRITE_OPS = _NO_RT_WRITE | {
+    "mtspr", "fscrwr", "dfceq", "dfcmeq", "dfcgt", "dfcmgt", "dftsv",
+}
+
+_ZERO_ID_IMM_OPS = {
+    "ai", "ahi", "ori", "orhi", "orbi", "xori", "xorhi", "xorbi",
+    "shli", "shlhi", "roti", "rothi", "rotmi", "rotmai", "rotmhi", "rotmahi",
+    "shlqbyi", "rotqbyi", "shlqbii", "rotqbii", "rothmi", "rotqmbii", "rotqmbyi",
+}
+
+
+def _is_zero_imm_copy(insn: SPUInstruction):
+    """Return `(rt, ra)` if `insn` is an immediate op with immediate == 0
+    that copies `ra` to `rt` unchanged, else None."""
+    mn = insn.mnemonic
+    if mn not in _ZERO_ID_IMM_OPS:
+        return None
+    ops = _ops(insn.operands)
+    if len(ops) < 3:
+        return None
+    rt_i = _reg_int(ops[0])
+    ra_i = _reg_int(ops[1])
+    if rt_i is None or ra_i is None:
+        return None
+    tok = ops[2].strip()
+    if mn in _SH_IMM and tok.startswith("$r"):
+        tok = tok[2:]
+    else:
+        tok = _imm(tok)
+    try:
+        if int(tok, 0) == 0:
+            return (rt_i, ra_i)
+    except ValueError:
+        return None
+    return None
+
+
+def _reg_int(token: str):
+    """'$r12' -> 12, else None."""
+    m = re.match(r"^\$r(\d+)$", token.strip())
+    return int(m.group(1)) if m else None
+
+
+def _written_reg(insn: SPUInstruction):
+    """Return the GPR index written by `insn`, or None if it writes no GPR."""
+    mn = insn.mnemonic
+    if mn in _NO_WRITE_OPS:
+        return None
+    if mn in ("brsl", "brasl", "bisl", "bisled"):
+        return insn.raw & 0x7F
+    if mn in _WRITE_ONLY_OPS or mn in _RMW_DEST_OPS:
+        ops = _ops(insn.operands)
+        if ops:
+            r = _reg_int(ops[0])
+            if r is not None:
+                return r
+        return _dest_reg(insn)
+    return None
+
+
+def _read_regs(insn: SPUInstruction, copy_simplify: bool = False) -> set[int]:
+    """Return the set of GPR indices read by the translated C code for `insn`."""
+    mn = insn.mnemonic
+    ops = _ops(insn.operands)
+    reads: set[int] = set()
+
+    if mn in ("nop", "lnop", "sync", "dsync", "syncc", "fscrwr", "stop", "stopd",
+              "dfceq", "dfcmeq", "dfcgt", "dfcmgt", "dftsv",
+              "hbr", "hbra", "hbrr", "mtspr",
+              "il", "ila", "ilh", "ilhu", "fsmbi",
+              "lqa", "lqr", "rdch", "rchcnt",
+              "br", "bra", "brsl", "brasl", "iret"):
+        return reads
+
+    if mn == "lqd":
+        if len(ops) >= 2:
+            _, base = _disp_base(ops[1])
+            if base is not None:
+                reads.add(int(base))
+        return reads
+
+    if mn == "stqd":
+        if ops:
+            r = _reg_int(ops[0])
+            if r is not None:
+                reads.add(r)
+        if len(ops) >= 2:
+            _, base = _disp_base(ops[1])
+            if base is not None:
+                reads.add(int(base))
+        return reads
+
+    if mn in ("stqa", "stqr"):
+        if ops:
+            r = _reg_int(ops[0])
+            if r is not None:
+                reads.add(r)
+        return reads
+
+    if mn == "stqx":
+        for i in range(min(3, len(ops))):
+            r = _reg_int(ops[i])
+            if r is not None:
+                reads.add(r)
+        return reads
+
+    if mn == "lqx":
+        for i in (1, 2):
+            if i < len(ops):
+                r = _reg_int(ops[i])
+                if r is not None:
+                    reads.add(r)
+        return reads
+
+    if mn == "wrch":
+        if len(ops) >= 2:
+            r = _reg_int(ops[1])
+            if r is not None:
+                reads.add(r)
+        return reads
+
+    if mn in _COND_BR or mn == "bi":
+        if ops:
+            r = _reg_int(ops[0])
+            if r is not None:
+                reads.add(r)
+        return reads
+
+    if mn in ("biz", "binz", "bihz", "bihnz"):
+        for i in range(min(2, len(ops))):
+            r = _reg_int(ops[i])
+            if r is not None:
+                reads.add(r)
+        return reads
+
+    if mn == "bisl":
+        if ops:
+            r = _reg_int(ops[-1])
+            if r is not None:
+                reads.add(r)
+        return reads
+
+    if mn == "bisled":
+        reads.add((insn.raw >> 7) & 0x7F)
+        return reads
+
+    if mn in ("hgti", "hlgti", "heqi"):
+        if len(ops) >= 2:
+            r = _reg_int(ops[1])
+            if r is not None:
+                reads.add(r)
+        return reads
+
+    if mn in ("hgt", "hlgt", "heq"):
+        for i in (1, 2):
+            if i < len(ops):
+                r = _reg_int(ops[i])
+                if r is not None:
+                    reads.add(r)
+        return reads
+
+    if mn in _RMW_DEST_OPS:
+        if mn == "iohl":
+            if ops:
+                r = _reg_int(ops[0])
+                if r is not None:
+                    reads.add(r)
+        else:
+            for i in range(min(3, len(ops))):
+                r = _reg_int(ops[i])
+                if r is not None:
+                    reads.add(r)
+        return reads
+
+    if mn in _RR_UN or mn in _RI_IMM or mn in _SH_IMM:
+        if len(ops) >= 2:
+            r = _reg_int(ops[1])
+            if r is not None:
+                reads.add(r)
+        return reads
+
+    if mn in _RR_BIN:
+        if copy_simplify and mn in ("xor", "sf", "sfh") and len(ops) >= 3 and ops[1] == ops[2]:
+            return reads
+        for i in (1, 2):
+            if i < len(ops):
+                r = _reg_int(ops[i])
+                if r is not None:
+                    reads.add(r)
+        return reads
+
+    if mn in _RRR_DEST_OPS:
+        for i in (1, 2, 3):
+            if i < len(ops):
+                r = _reg_int(ops[i])
+                if r is not None:
+                    reads.add(r)
+        return reads
+
+    return reads
+
+
 def _is_identity_move(insn) -> bool:
     """`ai $rX,$rX,0` / `ori $rX,$rX,0` -- writes rX but preserves its value.
 
@@ -541,6 +836,18 @@ class SPULifter:
         # (links, lqr/stqr, transfer and return pcs) adds ctx->reloc_delta, which the
         # dispatcher sets to placement - canonical base on entry (spu_overlay_register_region_reloc).
         self.reloc = False
+        # --local-ib-lut: unit-local PC->fn LUT and self-loop goto fast-path for
+        # indirect branches (bi/biz/...) when SPU_DIRECT_TAILCALLS is enabled.
+        self.local_ib_lut = False
+        self.copy_simplify: bool = False
+        self.local_regs: str = "none"
+        self.max_selective_vecs: int = 8
+        self.max_selective_live_in: int = 4
+        self._hoisted_shufb: dict[int, str] = {}
+        self._fused_fi: dict[int, tuple[str, int, int]] = {}
+        self._local_vec_regs: set[int] = set()
+        self._local_scalar_regs: set[int] = set()
+        self._has_flush: bool = False
         # Addresses of `bi/biz/... $r0` that are COMPUTED TAIL JUMPS (r0 reloaded
         # via lqa/lqr), not function returns -- see compute_bi_r0_jumps(). Empty
         # set => every `bi $r0` is a return (the prior behaviour).
@@ -557,13 +864,22 @@ class SPULifter:
         func = LiftedFunction(name=f"{self.prefix}spu_func_{start:08X}",
                               start_addr=start, end_addr=end)
 
+        body_insns = [i for i in insns if start <= i.addr < end]
         internal: set[int] = set()
-        for insn in insns:
-            if insn.addr < start or insn.addr >= end:
-                continue
+        has_loop = False
+        has_self_loop_ib = False
+        for insn in body_insns:
             tgt = self._branch_target(insn)
             if tgt is not None and start <= tgt < end:
                 internal.add(tgt)
+                if tgt <= insn.addr:
+                    has_loop = True
+            if self._is_self_loop_ib(insn):
+                has_self_loop_ib = True
+
+        if has_self_loop_ib:
+            internal.add(start)
+            has_loop = True
 
         # Chunks merged into this function (--merge-chunks) are otherwise entered
         # through the drain loop, which delivers a pending SPU interrupt before
@@ -571,17 +887,84 @@ class SPULifter:
         # for its interrupt handler (DMA-list stall-and-notify) never wakes. So
         # each merged chunk entry hands back to the drain when one is pending.
         merged_starts = {a for a in getattr(self, "func_starts", ()) if start < a < end}
+
+        fused_skip, fused_fi = (
+            (set(), {}) if self.trace else self._analyze_est_fi_fusion(body_insns, internal | merged_starts)
+        )
+        hoisted_shufb = (
+            {} if self.trace else self._analyze_shufb_hoist(body_insns, has_loop)
+        )
+
+        is_inf_nop_loop = False
+        if body_insns and all(i.mnemonic in ("nop", "lnop", "br", "bra") for i in body_insns):
+            last_n = body_insns[-1]
+            ltgt_n = self._branch_target(last_n)
+            if last_n.mnemonic in ("br", "bra") and ltgt_n is not None and start <= ltgt_n < end:
+                is_inf_nop_loop = True
+
+        mode = "none" if self.trace else self.local_regs
+        use_local_regs = (
+            mode != "none"
+            and has_loop
+            and bool(body_insns)
+            and not is_inf_nop_loop
+            and self._is_local_reg_eligible(body_insns)
+            and (mode == "all" or not merged_starts)
+        )
+        if use_local_regs:
+            ro_scalar, ro_vec, rw_live_in, def_first, rw_regs = self._analyze_local_regs(
+                body_insns, internal | merged_starts, fused_skip, fused_fi, hoisted_shufb
+            )
+            if mode == "scalar":
+                ro_vec = rw_live_in = def_first = rw_regs = set()
+            elif mode == "selective":
+                ro_vec = set()
+                if (len(rw_regs) > self.max_selective_vecs
+                        or len(rw_live_in) > self.max_selective_live_in):
+                    rw_live_in = def_first = rw_regs = set()
+        else:
+            ro_scalar = ro_vec = rw_live_in = def_first = rw_regs = set()
+
+        # Hoist invariant spu_shuf_plan declarations and promoted local GPRs at
+        # the very top of the function, strictly BEFORE any loc_XXXXXXXX label.
+        for rc, kind in sorted(hoisted_shufb.items()):
+            if kind == "plan1":
+                func.body_lines.append(
+                    f"    const spu_shuf_plan1 _sp1_{rc} = spu_shuf_prep1(ctx->gpr[{rc}]);")
+            else:
+                func.body_lines.append(
+                    f"    const spu_shuf_plan _sp_{rc} = spu_shuf_prep(ctx->gpr[{rc}]);")
+
+        if use_local_regs:
+            for r in sorted(ro_scalar):
+                func.body_lines.append(f"    const uint32_t _s{r} = ctx->gpr[{r}]._u32[0];")
+            for r in sorted(ro_vec):
+                func.body_lines.append(f"    const u128 _r{r} = ctx->gpr[{r}];")
+            for r in sorted(rw_live_in):
+                func.body_lines.append(f"    u128 _r{r} = ctx->gpr[{r}];")
+            for r in sorted(def_first):
+                func.body_lines.append(f"    u128 _r{r};")
+            if rw_regs:
+                assigns = " ".join(f"ctx->gpr[{r}] = _r{r};" for r in sorted(rw_regs))
+                func.body_lines.append(f"#define _FLUSH_GPRS() do {{ {assigns} }} while (0)")
+
+        self._hoisted_shufb = hoisted_shufb
+        self._fused_fi = fused_fi
+        self._local_vec_regs = ro_vec | rw_regs
+        self._local_scalar_regs = ro_scalar
+        self._has_flush = bool(rw_regs)
         last_insn = None
-        for insn in insns:
-            if insn.addr < start or insn.addr >= end:
-                continue
+        for insn in body_insns:
             if insn.addr in internal or insn.addr in merged_starts:
                 func.body_lines.append(f"loc_{insn.addr:08X}:")
             if insn.addr in merged_starts:
                 func.body_lines.append(
-                    f"    if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) "
-                    f"{{ ctx->pc = {self._pc(insn.addr)}; g_spu_trampoline_fn = "
+                    f"    if (__builtin_expect(ctx->int_enable && (ctx->event_status & ctx->event_mask), 0)) "
+                    f"{{ {self._flush()}ctx->pc = {self._pc(insn.addr)}; g_spu_trampoline_fn = "
                     f"{self.prefix}spu_func_{insn.addr:08X}; return; }}")
+            if insn.addr in fused_skip:
+                last_insn = insn
+                continue
             c = self._translate(insn, func)
             if c:
                 if self.trace:
@@ -601,10 +984,21 @@ class SPULifter:
         if (last_insn is not None
                 and (last_insn.mnemonic not in _TERMINATORS
                      or (last_insn.mnemonic == "stop"
-                         and (last_insn.raw & 0x3FFF) in LV2_RESUMING_STOPS))
-                and end in getattr(self, "func_starts", set())):
-            func.body_lines.append(
-                f"    {{ SPU_DIRECT(ctx, {self._pc(end)}, {self.prefix}spu_func_{end:08X}); }}")
+                         and (last_insn.raw & 0x3FFF) in LV2_RESUMING_STOPS))):
+            if end in getattr(self, "func_starts", set()):
+                func.body_lines.append(
+                    f"    {{ {self._flush()}SPU_DIRECT(ctx, {self._pc(end)}, {self.prefix}spu_func_{end:08X}); }}")
+            elif self._has_flush:
+                func.body_lines.append(f"    {self._flush().strip()}")
+
+        if self._has_flush:
+            func.body_lines.append("#undef _FLUSH_GPRS")
+
+        self._hoisted_shufb = {}
+        self._fused_fi = {}
+        self._local_vec_regs = set()
+        self._local_scalar_regs = set()
+        self._has_flush = False
 
         # Infinite no-op self-loop (the SPU `br .` halt idiom): a function whose
         # whole body is nops + an unconditional branch back into itself does
@@ -612,20 +1006,376 @@ class SPULifter:
         # an infinite C loop that hangs the SPU host thread forever (e.g. the
         # SPURS task runtime's terminal/idle state). Render it as a clean abort
         # (spu_halt longjmps back to the dispatcher) so the host thread returns.
-        body_insns = [i for i in insns if start <= i.addr < end]
-        if body_insns and all(i.mnemonic in ("nop", "lnop", "br", "bra")
-                              for i in body_insns):
-            last = body_insns[-1]
-            ltgt = self._branch_target(last)
-            if (last.mnemonic in ("br", "bra") and ltgt is not None
-                    and start <= ltgt < end):
-                func.body_lines = [
-                    "    /* infinite no-op self-loop (SPU halt idiom) -> abort */",
-                    "    spu_halt(ctx); return;",
-                ]
+        if is_inf_nop_loop:
+            func.body_lines = [
+                "    /* infinite no-op self-loop (SPU halt idiom) -> abort */",
+                "    spu_halt(ctx); return;",
+            ]
 
         self.functions.append(func)
         return func
+
+    def _g(self, reg) -> str:
+        try:
+            ri = int(reg)
+        except (TypeError, ValueError):
+            return f"ctx->gpr[{reg}]"
+        if ri in self._local_vec_regs:
+            return f"_r{ri}"
+        return f"ctx->gpr[{ri}]"
+
+    def _g_u32(self, reg) -> str:
+        try:
+            ri = int(reg)
+        except (TypeError, ValueError):
+            return f"ctx->gpr[{reg}]._u32[0]"
+        if ri in self._local_scalar_regs:
+            return f"_s{ri}"
+        if ri in self._local_vec_regs:
+            return f"_r{ri}._u32[0]"
+        return f"ctx->gpr[{ri}]._u32[0]"
+
+    def _g_u16(self, reg) -> str:
+        try:
+            ri = int(reg)
+        except (TypeError, ValueError):
+            return f"ctx->gpr[{reg}]._u16[0]"
+        if ri in self._local_scalar_regs:
+            return f"((uint16_t)_s{ri})"
+        if ri in self._local_vec_regs:
+            return f"_r{ri}._u16[0]"
+        return f"ctx->gpr[{ri}]._u16[0]"
+
+    def _flush(self) -> str:
+        return "_FLUSH_GPRS(); " if self._has_flush else ""
+
+    def _is_local_reg_eligible(self, body_insns: list[SPUInstruction]) -> bool:
+        for insn in body_insns:
+            mn = insn.mnemonic
+            if mn in ("bisl", "bisled", "rdch", "wrch", "rchcnt"):
+                return False
+            if mn in ("brsl", "brasl"):
+                tgt = self._branch_target(insn)
+                if tgt not in (insn.addr, insn.addr + 4):
+                    return False
+            if mn == "stop" and (insn.raw & 0x3FFF) in LV2_RESUMING_STOPS:
+                return False
+        return True
+
+    def _insn_rw_detail(self, insn: SPUInstruction, fused_fi: dict, hoisted_shufb: dict):
+        """Return `(vec_reads, scalar_reads, write_reg, is_noop_self_move)` for `insn`."""
+        addr = insn.addr
+        if addr in fused_fi:
+            _, dst, src = fused_fi[addr]
+            return ({src}, set(), dst, False)
+
+        mn = insn.mnemonic
+        ops = _ops(insn.operands)
+        if self.copy_simplify:
+            z = _is_zero_imm_copy(insn)
+            if z is not None:
+                r_t, r_a = z
+                if r_t == r_a:
+                    return (set(), set(), None, True)
+                return ({r_a}, set(), r_t, False)
+
+            if mn in ("or", "and") and len(ops) >= 3 and ops[1] == ops[2]:
+                r_t = _reg_int(ops[0])
+                r_a = _reg_int(ops[1])
+                if r_t is not None and r_a is not None:
+                    if r_t == r_a:
+                        return (set(), set(), None, True)
+                    return ({r_a}, set(), r_t, False)
+
+            if mn in ("xor", "sf", "sfh") and len(ops) >= 3 and ops[1] == ops[2]:
+                r_t = _reg_int(ops[0])
+                if r_t is not None:
+                    return (set(), set(), r_t, False)
+
+        if mn == "shufb":
+            vreads = set()
+            for i in (1, 2):
+                if i < len(ops):
+                    r = _reg_int(ops[i])
+                    if r is not None:
+                        vreads.add(r)
+            if len(ops) >= 4:
+                rc = _reg_int(ops[3])
+                if rc is not None and rc not in hoisted_shufb:
+                    vreads.add(rc)
+            return (vreads, set(), _written_reg(insn), False)
+
+        w = _written_reg(insn)
+        if mn == "lqd":
+            sreads = set()
+            if len(ops) >= 2:
+                _, base = _disp_base(ops[1])
+                if base is not None:
+                    sreads.add(int(base))
+            return (set(), sreads, w, False)
+
+        if mn == "stqd":
+            vreads = set()
+            sreads = set()
+            if ops:
+                r = _reg_int(ops[0])
+                if r is not None:
+                    vreads.add(r)
+            if len(ops) >= 2:
+                _, base = _disp_base(ops[1])
+                if base is not None:
+                    sreads.add(int(base))
+            return (vreads, sreads, None, False)
+
+        if mn == "lqx":
+            sreads = set()
+            for i in (1, 2):
+                if i < len(ops):
+                    r = _reg_int(ops[i])
+                    if r is not None:
+                        sreads.add(r)
+            return (set(), sreads, w, False)
+
+        if mn == "stqx":
+            vreads = set()
+            sreads = set()
+            if ops:
+                r = _reg_int(ops[0])
+                if r is not None:
+                    vreads.add(r)
+            for i in (1, 2):
+                if i < len(ops):
+                    r = _reg_int(ops[i])
+                    if r is not None:
+                        sreads.add(r)
+            return (vreads, sreads, None, False)
+
+        if mn in _COND_BR:
+            sreads = set()
+            if ops:
+                r = _reg_int(ops[0])
+                if r is not None:
+                    sreads.add(r)
+            return (set(), sreads, None, False)
+
+        if mn == "bi":
+            sreads = set()
+            if ops:
+                r = _reg_int(ops[0])
+                if r is not None:
+                    if not ((r == 0 and addr not in self.bi_r0_jump) or addr in self.link_return):
+                        sreads.add(r)
+            return (set(), sreads, None, False)
+
+        if mn in ("biz", "binz", "bihz", "bihnz"):
+            sreads = set()
+            if ops:
+                r0 = _reg_int(ops[0])
+                if r0 is not None:
+                    sreads.add(r0)
+            if len(ops) >= 2:
+                r1 = _reg_int(ops[1])
+                if r1 is not None:
+                    if not ((r1 == 0 and addr not in self.bi_r0_jump) or addr in self.link_return):
+                        sreads.add(r1)
+            return (set(), sreads, None, False)
+
+        if mn in ("hgti", "hlgti", "heqi"):
+            sreads = set()
+            if len(ops) >= 2:
+                r = _reg_int(ops[1])
+                if r is not None:
+                    sreads.add(r)
+            return (set(), sreads, None, False)
+
+        if mn in ("hgt", "hlgt", "heq"):
+            sreads = set()
+            for i in (1, 2):
+                if i < len(ops):
+                    r = _reg_int(ops[i])
+                    if r is not None:
+                        sreads.add(r)
+            return (set(), sreads, None, False)
+
+        return (_read_regs(insn), set(), w, False)
+
+    def _analyze_local_regs(self, body_insns: list[SPUInstruction], block_starts: set[int],
+                            fused_skip: set[int], fused_fi: dict, hoisted_shufb: dict):
+        """Partition GPRs used in a loop function into:
+          ro_scalar  -- read-only, strictly scalar (._u32[0]/._u16[0])
+          ro_vec     -- read-only, used as u128
+          rw_live_in -- written in function and potentially read/live-out before def
+          def_first  -- guaranteed written in entry basic block before any read/barrier
+          rw_regs    -- all written GPRs (rw_live_in | def_first)
+        """
+        vec_reads: set[int] = set()
+        scalar_reads: set[int] = set()
+        writes: set[int] = set()
+
+        for insn in body_insns:
+            if insn.addr in fused_skip:
+                continue
+            vr, sr, w, is_noop = self._insn_rw_detail(insn, fused_fi, hoisted_shufb)
+            if is_noop:
+                continue
+            vec_reads |= vr
+            scalar_reads |= sr
+            if w is not None:
+                writes.add(w)
+
+        all_reads = vec_reads | scalar_reads
+        ro_regs = all_reads - writes
+        ro_scalar = ro_regs - vec_reads
+        ro_vec = ro_regs - ro_scalar
+        rw_regs = writes
+
+        seen_read: set[int] = set()
+        def_first: set[int] = set()
+        for idx, insn in enumerate(body_insns):
+            if idx > 0 and insn.addr in block_starts:
+                break
+            if insn.addr in fused_skip:
+                continue
+            vr, sr, w, is_noop = self._insn_rw_detail(insn, fused_fi, hoisted_shufb)
+            if not is_noop:
+                seen_read |= vr | sr
+                if w is not None and w not in seen_read:
+                    def_first.add(w)
+            if self._is_block_barrier(insn):
+                break
+
+        rw_live_in = rw_regs - def_first
+        return ro_scalar, ro_vec, rw_live_in, def_first, rw_regs
+
+    def _is_self_loop_ib(self, insn: SPUInstruction) -> bool:
+        if not self.local_ib_lut or self.reloc:
+            return False
+        mn = insn.mnemonic
+        if mn not in ("bi", "biz", "binz", "bihz", "bihnz"):
+            return False
+        if insn.raw & 0xC0000:
+            return False
+        tgt_reg = _bi_target_reg(insn)
+        if tgt_reg is None:
+            return False
+        addr = insn.addr
+        if (tgt_reg == "0" and addr not in self.bi_r0_jump) or addr in self.link_return:
+            return False
+        return True
+
+    @staticmethod
+    def _is_block_barrier(insn: SPUInstruction) -> bool:
+        mn = insn.mnemonic
+        if mn in ("br", "bra", "brsl", "brasl", "bi", "iret", "bisl", "bisled",
+                  "biz", "binz", "bihz", "bihnz", "stop", "stopd",
+                  "sync", "dsync", "syncc", "rdch", "rchcnt", "wrch",
+                  "hgti", "hlgti", "heqi", "hgt", "hlgt", "heq",
+                  "dfceq", "dfcmeq", "dfcgt", "dfcmgt", "dftsv") or mn in _COND_BR:
+            return True
+        if mn in ("cflts", "cfltu"):
+            ops = _ops(insn.operands)
+            if len(ops) >= 3:
+                try:
+                    if int(_imm(ops[2]), 0) <= 14:
+                        return True
+                except ValueError:
+                    return True
+        return False
+
+    def _analyze_est_fi_fusion(self, body_insns: list[SPUInstruction],
+                               block_starts: set[int]) -> tuple[set[int], dict[int, tuple[str, int, int]]]:
+        """Match basic-block-local `frsqest`/`frest` + `fi` pairs when the
+        estimate register is unused after `fi` (either overwritten by `fi`
+        itself or overwritten before any read in the same basic block)."""
+        blocks: list[list[SPUInstruction]] = []
+        cur: list[SPUInstruction] = []
+        for insn in body_insns:
+            if cur and insn.addr in block_starts:
+                blocks.append(cur)
+                cur = []
+            cur.append(insn)
+            if self._is_block_barrier(insn):
+                blocks.append(cur)
+                cur = []
+        if cur:
+            blocks.append(cur)
+
+        fused_skip: set[int] = set()
+        fused_fi: dict[int, tuple[str, int, int]] = {}
+        for blk in blocks:
+            for i, insn in enumerate(blk):
+                if insn.mnemonic not in ("frsqest", "frest"):
+                    continue
+                ops_i = _ops(insn.operands)
+                if len(ops_i) < 2:
+                    continue
+                est = _reg_int(ops_i[0])
+                src = _reg_int(ops_i[1])
+                if est is None or src is None or est == src:
+                    continue
+                helper = "spu_frsqest_fi" if insn.mnemonic == "frsqest" else "spu_frest_fi"
+
+                for j in range(i + 1, len(blk)):
+                    cand = blk[j]
+                    if cand.mnemonic == "fi":
+                        ops_j = _ops(cand.operands)
+                        if len(ops_j) >= 3:
+                            dst = _reg_int(ops_j[0])
+                            ra_j = _reg_int(ops_j[1])
+                            rb_j = _reg_int(ops_j[2])
+                            if dst is not None and ra_j == src and rb_j == est:
+                                dead_after = (dst == est)
+                                if not dead_after:
+                                    for k in range(j + 1, len(blk)):
+                                        if est in _read_regs(blk[k], self.copy_simplify):
+                                            break
+                                        if _written_reg(blk[k]) == est:
+                                            dead_after = True
+                                            break
+                                if dead_after:
+                                    fused_skip.add(insn.addr)
+                                    fused_fi[cand.addr] = (helper, dst, src)
+                                break
+                    if est in _read_regs(cand, self.copy_simplify):
+                        break
+                    w = _written_reg(cand)
+                    if w == est or w == src:
+                        break
+        return fused_skip, fused_fi
+
+    @staticmethod
+    def _analyze_shufb_hoist(body_insns: list[SPUInstruction], has_loop: bool) -> dict[int, str]:
+        """Identify shufb control mask registers that are function-invariant in
+        a call-free function and worthy of hoisting (`spu_shuf_prep` / `prep1`)."""
+        for insn in body_insns:
+            if insn.mnemonic in ("brsl", "brasl", "bisl", "bisled"):
+                return {}
+            if insn.mnemonic == "stop" and (insn.raw & 0x3FFF) in LV2_RESUMING_STOPS:
+                return {}
+
+        written_regs: set[int] = set()
+        counts: dict[int, int] = {}
+        all_same: dict[int, bool] = {}
+        for insn in body_insns:
+            w = _written_reg(insn)
+            if w is not None:
+                written_regs.add(w)
+            if insn.mnemonic == "shufb":
+                ops = _ops(insn.operands)
+                if len(ops) >= 4:
+                    rc = _reg_int(ops[3])
+                    if rc is not None:
+                        counts[rc] = counts.get(rc, 0) + 1
+                        same = (ops[1] == ops[2])
+                        all_same[rc] = all_same.get(rc, True) and same
+
+        hoisted: dict[int, str] = {}
+        for rc, cnt in counts.items():
+            if rc in written_regs:
+                continue
+            if cnt >= 2 or (has_loop and cnt >= 1):
+                hoisted[rc] = "plan1" if all_same[rc] else "plan2"
+        return hoisted
 
     def _pc(self, a: int) -> str:
         """A local-store address derived from the code's own placement: a constant, or
@@ -675,7 +1425,8 @@ class SPULifter:
         def rt(): return _reg(ops[0])
         def ra(): return _reg(ops[1])
         def rb(): return _reg(ops[2])
-        def g(i): return f"ctx->gpr[{i}]"
+        g = self._g
+        gu32 = self._g_u32
 
         # ---- nop / sync / stop ----
         if mn in ("nop", "lnop"):
@@ -698,11 +1449,21 @@ class SPULifter:
                 # lv2 services these and resumes at the next instruction (the
                 # reply is read from the inbound mailbox right after the stop).
                 # spu_stop puts the context back to RUNNING when it serviced it.
-                return (f"ctx->stop_code = 0x{code:X}u; "
+                return (f"{self._flush()}ctx->stop_code = 0x{code:X}u; "
                         f"ctx->status = SPU_STATUS_STOPPED_BY_STOP; spu_stop(ctx); "
                         f"if (ctx->status != SPU_STATUS_RUNNING) return;")
-            return (f"ctx->stop_code = 0x{code:X}u; "
+            return (f"{self._flush()}ctx->stop_code = 0x{code:X}u; "
                     f"ctx->status = SPU_STATUS_STOPPED_BY_STOP; spu_stop(ctx); return;")
+
+        if not self.trace and self.copy_simplify:
+            z = _is_zero_imm_copy(insn)
+            if z is not None:
+                r_t, r_a = z
+                return "" if r_t == r_a else f"{g(r_t)} = {g(r_a)};"
+            if mn in ("or", "and") and len(ops) >= 3 and ra() == rb():
+                return "" if rt() == ra() else f"{g(rt())} = {g(ra())};"
+            if mn in ("xor", "sf", "sfh") and len(ops) >= 3 and ra() == rb():
+                return f"{g(rt())} = spu_zero();"
 
         # ---- immediate loaders ----
         if mn == "il":
@@ -729,27 +1490,26 @@ class SPULifter:
         # SPU at the faulty data; emitting a no-op here let bad data sail
         # into silent million-iteration wedges. Honor the halt with a log.
         if mn in ("hgti", "hlgti", "heqi", "hgt", "hlgt", "heq"):
-            pw = lambda i: f"{g(i)}._u32[0]"
             if mn == "heqi":
-                cond = f"(int32_t){pw(ra())} == (int32_t)({_imm(ops[2])})"
+                cond = f"(int32_t){gu32(ra())} == (int32_t)({_imm(ops[2])})"
             elif mn == "hgti":
-                cond = f"(int32_t){pw(ra())} > (int32_t)({_imm(ops[2])})"
+                cond = f"(int32_t){gu32(ra())} > (int32_t)({_imm(ops[2])})"
             elif mn == "hlgti":
-                cond = f"{pw(ra())} > (uint32_t)({_imm(ops[2])})"
+                cond = f"{gu32(ra())} > (uint32_t)({_imm(ops[2])})"
             elif mn == "heq":
-                cond = f"{pw(ra())} == {pw(rb())}"
+                cond = f"{gu32(ra())} == {gu32(rb())}"
             elif mn == "hgt":
-                cond = f"(int32_t){pw(ra())} > (int32_t){pw(rb())}"
+                cond = f"(int32_t){gu32(ra())} > (int32_t){gu32(rb())}"
             else:  # hlgt
-                cond = f"{pw(ra())} > {pw(rb())}"
-            return (f"if ({cond}) {{ extern void spu_halt(spu_context*); "
+                cond = f"{gu32(ra())} > {gu32(rb())}"
+            return (f"if ({cond}) {{ {self._flush()}extern void spu_halt(spu_context*); "
                     f"fprintf(stderr, \"[spu] HALT-ASSERT {mn} pc=0x{addr:05X} "
                     f"img=%d\\n\", ctx->image_id); "
                     f"ctx->status = SPU_STATUS_STOPPED_BY_HALT; "
                     f"spu_halt(ctx); return; }}")
         if mn == "stopd":
             # stopd has no code field; the architected stop code it reports is 0x3FFF (RPCS3 STOPD).
-            return ("ctx->stop_code = 0x3FFFu; "
+            return (f"{self._flush()}ctx->stop_code = 0x3FFFu; "
                     "ctx->status = SPU_STATUS_STOPPED_BY_STOP; spu_stop(ctx); return;")
 
         # dfceq, dfcmeq, dfcgt, dfcmgt, dftsv: a CBE SPU does not implement them
@@ -762,7 +1522,7 @@ class SPULifter:
         # spu_unsupported below, which tolerates data in .text that never executes:
         # these are opcodes the console rejects, so reaching one is a hard stop.
         if mn in ("dfceq", "dfcmeq", "dfcgt", "dfcmgt", "dftsv"):
-            return (f"ctx->pc = {self._pc(addr)}; "
+            return (f"{self._flush()}ctx->pc = {self._pc(addr)}; "
                     f"fprintf(stderr, \"[spu] INVALID-OP {mn} (0x%08X) at LS 0x%05X "
                     f"img=%d\\n\", 0x{insn.raw:08X}u, (unsigned)ctx->pc, ctx->image_id); "
                     f"ctx->status = SPU_STATUS_STOPPED_BY_HALT; "
@@ -783,7 +1543,7 @@ class SPULifter:
                 uns = 1 if mn == "cfltu" else 0
                 src = g(ra())
                 return (f"{{ int cfl_l = spu_cfl_unmodelled_lane({src}, {i8}, {uns}); "
-                        f"if (cfl_l >= 0) {{ ctx->pc = {self._pc(addr)}; "
+                        f"if (cfl_l >= 0) {{ {self._flush()}ctx->pc = {self._pc(addr)}; "
                         f"fprintf(stderr, \"[spu] INVALID-OP {mn}: unmodelled cflts/cfltu lane ({mn} I8={i8} lane=%d in=0x%08X) "
                         f"(0x%08X) at LS 0x%05X img=%d\\n\", "
                         f"cfl_l, (unsigned){src}._u32[cfl_l], 0x{insn.raw:08X}u, (unsigned)ctx->pc, ctx->image_id); "
@@ -791,100 +1551,26 @@ class SPULifter:
                         f"spu_halt(ctx); return; }} }} "
                         f"{g(rt())} = spu_{mn}({src}, {i8});")
 
+        if addr in self._fused_fi:
+            helper, dst, src = self._fused_fi[addr]
+            return f"{g(dst)} = {helper}({g(src)});"
+
         # ---- integer arithmetic (register) ----
-        rr_bin = {
-            "a": "spu_a", "sf": "spu_sf", "ah": "spu_ah", "sfh": "spu_sfh",
-            "and": "spu_and", "or": "spu_or", "xor": "spu_xor",
-            "nand": "spu_nand", "nor": "spu_nor", "andc": "spu_andc", "orc": "spu_orc",
-            "ceq": "spu_ceq", "ceqh": "spu_ceqh", "ceqb": "spu_ceqb",
-            "cgt": "spu_cgt", "cgth": "spu_cgth", "cgtb": "spu_cgtb",
-            "clgt": "spu_clgt", "clgth": "spu_clgth", "clgtb": "spu_clgtb",
-            "mpy": "spu_mpy", "mpyu": "spu_mpyu",
-            "mpyh": "spu_mpyh", "mpyhh": "spu_mpyhh", "mpys": "spu_mpys",
-            "fa": "spu_fa", "fs": "spu_fs", "fm": "spu_fm",
-            "fi": "spu_fi",   # floating interpolate (reciprocal refine)
-            "fceq": "spu_fceq", "fcgt": "spu_fcgt",
-            "fcmeq": "spu_fcmeq", "fcmgt": "spu_fcmgt",
-            # double-precision (2 doubles/reg); the double compares are above (invalid)
-            "dfa": "spu_dfa", "dfs": "spu_dfs", "dfm": "spu_dfm",
-            "mpyhhu": "spu_mpyhhu",
-            "eqv": "spu_eqv", "absdb": "spu_absdb", "avgb": "spu_avgb",
-            "cg": "spu_cg", "bg": "spu_bg",
-            "sumb": "spu_sumb",
-            # double precision
-            "dfa": "spu_dfa", "dfs": "spu_dfs", "dfm": "spu_dfm",
-            # Phase 2: register-variable shifts/rotates
-            "shl": "spu_shl", "shlh": "spu_shlh",
-            "rot": "spu_rot", "roth": "spu_roth",
-            "shlqbi": "spu_shlqbi",  "rotqbi": "spu_rotqbi",
-            "shlqby": "spu_shlqby",  "rotqby": "spu_rotqby",
-            "shlqbybi": "spu_shlqbybi", "rotqbybi": "spu_rotqbybi",
-            # Phase 3: rotate-and-mask (register-variable)
-            "rotm": "spu_rotm", "rotma": "spu_rotma",
-            "rothm": "spu_rothm", "rotmah": "spu_rothma",
-            "rotqmbi": "spu_rotqmbi", "rotqmby": "spu_rotqmby",
-            "rotqmbybi": "spu_rotqmbybi",
-            # Phase 3: indexed constant generators (insertion masks)
-            "cbx": "spu_cbx", "chx": "spu_chx",
-            "cwx": "spu_cwx", "cdx": "spu_cdx",
-        }
-        if mn in rr_bin:
-            return f"{g(rt())} = {rr_bin[mn]}({g(ra())}, {g(rb())});"
+        if mn in _RR_BIN:
+            return f"{g(rt())} = {_RR_BIN[mn]}({g(ra())}, {g(rb())});"
 
         # ---- unary (register) ----
-        rr_un = {
-            "clz": "spu_clz", "cntb": "spu_cntb",
-            "fscrrd": "spu_fscrrd",
-            "gb": "spu_gb", "gbh": "spu_gbh", "gbb": "spu_gbb",
-            "fesd": "spu_fesd", "frds": "spu_frds",
-            "frsqest": "spu_frsqest", "frest": "spu_frest",
-            "fesd": "spu_fesd", "frds": "spu_frds",   # single<->double convert
-            # Phase 3
-            "xsbh": "spu_xsbh", "xshw": "spu_xshw", "xswd": "spu_xswd",
-            "orx": "spu_orx",
-            "fsm": "spu_fsm", "fsmh": "spu_fsmh", "fsmb": "spu_fsmb",
-            "mfspr": "spu_mfspr",
-        }
-        if mn in rr_un:
-            return f"{g(rt())} = {rr_un[mn]}({g(ra())});"
+        if mn in _RR_UN:
+            return f"{g(rt())} = {_RR_UN[mn]}({g(ra())});"
 
         # ---- move register (or rt,ra,ra) handled by generic 'or' above ----
 
         # ---- arithmetic / logical / compare immediate ----
-        ri_imm = {
-            "ai": "spu_ai", "ahi": "spu_ahi", "sfi": "spu_sfi", "sfhi": "spu_sfhi",
-            "andi": "spu_andi", "ori": "spu_ori", "xori": "spu_xori",
-            "ceqi": "spu_ceqi", "cgti": "spu_cgti", "clgti": "spu_clgti",
-            "ceqbi": "spu_ceqbi", "ceqhi": "spu_ceqhi",
-            "clgtbi": "spu_clgtbi", "clgthi": "spu_clgthi",
-            "cgthi": "spu_cgthi", "cgtbi": "spu_cgtbi",
-            "mpyi": "spu_mpyi", "mpyui": "spu_mpyui",
-            # Phase 3: halfword/byte immediate logic
-            "andhi": "spu_andhi", "andbi": "spu_andbi",
-            "orhi":  "spu_orhi",  "orbi":  "spu_orbi",
-            "xorhi": "spu_xorhi", "xorbi": "spu_xorbi",
-            # RI8 float<->int conversions with scale (i8 in ops[2])
-            "cflts": "spu_cflts", "cfltu": "spu_cfltu",
-            "csflt": "spu_csflt", "cuflt": "spu_cuflt",
-        }
-        if mn in ri_imm:
-            return f"{g(rt())} = {ri_imm[mn]}({g(ra())}, {_imm(ops[2])});"
+        if mn in _RI_IMM:
+            return f"{g(rt())} = {_RI_IMM[mn]}({g(ra())}, {_imm(ops[2])});"
 
         # ---- shift / rotate immediate ----
-        sh_imm = {
-            "shli": "spu_shli", "shlhi": "spu_shlhi",
-            "roti": "spu_roti", "rothi": "spu_rothi",
-            "rotmi": "spu_rotmi", "rotmai": "spu_rotmai", "rotmhi": "spu_rotmhi",
-            "rotmahi": "spu_rotmahi",
-            "shlqbyi": "spu_shlqbyi", "rotqbyi": "spu_rotqbyi",
-            "shlqbii": "spu_shlqbii", "rotqbii": "spu_rotqbii",
-            # Phase 3: rotate-and-mask immediate + d-form constant generators
-            "rothmi": "spu_rothmi",
-            "rotqmbii": "spu_rotqmbii", "rotqmbyi": "spu_rotqmbyi",
-            "cbd": "spu_cbd", "chd": "spu_chd",
-            "cwd": "spu_cwd", "cdd": "spu_cdd",
-        }
-        if mn in sh_imm:
+        if mn in _SH_IMM:
             # Disassembler quirk: the quad shift/rotate RI7 forms (shlqbyi,
             # rotqbyi, shlqbii, rotqbii) are matched against SPU_RR first and
             # therefore emitted with 3-register operands, with the i7 bits
@@ -895,15 +1581,28 @@ class SPULifter:
                 tok = tok[2:]
             else:
                 tok = _imm(tok)
-            return f"{g(rt())} = {sh_imm[mn]}({g(ra())}, {tok});"
+            return f"{g(rt())} = {_SH_IMM[mn]}({g(ra())}, {tok});"
 
         # ---- select / shuffle (RRR: rt, ra, rb, rc) ----
         if mn == "selb":
             rc = _reg(ops[3])
             return f"{g(rt())} = spu_selb({g(ra())}, {g(rb())}, {g(rc)});"
         if mn == "shufb":
-            rc = _reg(ops[3])
-            return f"{g(rt())} = spu_shufb({g(ra())}, {g(rb())}, {g(rc)});"
+            r_t, r_a, r_b, r_c = rt(), ra(), rb(), _reg(ops[3])
+            try:
+                rc_i = int(r_c)
+            except ValueError:
+                rc_i = -1
+            plan_kind = self._hoisted_shufb.get(rc_i)
+            if plan_kind == "plan1":
+                return f"{g(r_t)} = spu_shufb1_p({g(r_a)}, &_sp1_{rc_i});"
+            if plan_kind == "plan2":
+                if r_a == r_b:
+                    return f"{g(r_t)} = spu_shufb1_from_p({g(r_a)}, &_sp_{rc_i});"
+                return f"{g(r_t)} = spu_shufb_p({g(r_a)}, {g(r_b)}, &_sp_{rc_i});"
+            if r_a == r_b:
+                return f"{g(r_t)} = spu_shufb1({g(r_a)}, {g(r_c)});"
+            return f"{g(r_t)} = spu_shufb({g(r_a)}, {g(r_b)}, {g(r_c)});"
         if mn in ("fma", "fms", "fnms", "mpya"):
             rc = _reg(ops[3])
             return f"{g(rt())} = spu_{mn}({g(ra())}, {g(rb())}, {g(rc)});"
@@ -924,11 +1623,11 @@ class SPULifter:
         if mn == "lqd":
             disp, base = _disp_base(ops[1])
             if disp is not None:
-                return f"{g(rt())} = spu_ls_read128(ctx, {g(base)}._u32[0] + {disp});"
+                return f"{g(rt())} = spu_ls_read128(ctx, {gu32(base)} + {disp});"
         if mn == "stqd":
             disp, base = _disp_base(ops[1])
             if disp is not None:
-                return f"spu_ls_write128(ctx, {g(base)}._u32[0] + {disp}, {g(rt())});"
+                return f"spu_ls_write128(ctx, {gu32(base)} + {disp}, {g(rt())});"
         if mn in ("lqa", "lqr"):
             # lqr's address is pc-relative (the disassembler gives it absolute): under --reloc it moves with the code
             a = self._pc(int(_imm(ops[1]), 0)) if mn == "lqr" and self.reloc else _imm(ops[1])
@@ -937,9 +1636,9 @@ class SPULifter:
             a = self._pc(int(_imm(ops[1]), 0)) if mn == "stqr" and self.reloc else _imm(ops[1])
             return f"spu_ls_write128(ctx, {a}, {g(rt())});"
         if mn == "lqx":
-            return f"{g(rt())} = spu_ls_read128(ctx, {g(ra())}._u32[0] + {g(rb())}._u32[0]);"
+            return f"{g(rt())} = spu_ls_read128(ctx, {gu32(ra())} + {gu32(rb())});"
         if mn == "stqx":
-            return f"spu_ls_write128(ctx, {g(ra())}._u32[0] + {g(rb())}._u32[0], {g(rt())});"
+            return f"spu_ls_write128(ctx, {gu32(ra())} + {gu32(rb())}, {g(rt())});"
 
         # ---- channel ops ----
         if mn == "rdch":
@@ -960,7 +1659,7 @@ class SPULifter:
             # `goto loc_self` busy-spins the host thread forever; stop the SPU
             # instead (same halt path the lifter emits for a `stop` instruction).
             if tgt == addr:
-                return "ctx->status = SPU_STATUS_STOPPED_BY_HALT; return;"
+                return f"{self._flush()}ctx->status = SPU_STATUS_STOPPED_BY_HALT; return;"
             return self._uncond_branch(tgt, func)
         if mn in ("brsl", "brasl"):
             # The disassembler drops the link register from brsl operands, so
@@ -977,7 +1676,7 @@ class SPULifter:
             # boot in cri_audio_00023C58). Set the link, then stop the SPU (same
             # halt path the lifter emits for a `stop` instruction).
             if tgt == addr:
-                return f"{link} ctx->status = SPU_STATUS_STOPPED_BY_HALT; return;"
+                return f"{link} {self._flush()}ctx->status = SPU_STATUS_STOPPED_BY_HALT; return;"
             # PC-GETTER IDIOM: `brsl rX, .+4` (target == next instruction) just
             # loads PC+4 into rX for PC-relative addressing / computed jump tables;
             # it is NOT a real call. Emitting a host call here imbalances the C
@@ -1017,7 +1716,7 @@ class SPULifter:
             # Cross-function conditional branch = conditional tail: a direct
             # tail call when the drain has nothing to do on this step, else
             # the trampoline and unwind (SPU_DIRECT, spu_context.h).
-            return (f"if ({cond}) {{ SPU_DIRECT(ctx, {self._pc(tgt)}, "
+            return (f"if ({cond}) {{ {self._flush()}SPU_DIRECT(ctx, {self._pc(tgt)}, "
                     f"{self.prefix}spu_func_{tgt:08X}); }}")
         # Interrupt enable/disable bits on the bi family (bie/bid, irete/iretd,
         # bisle(d)...): bit 0x40000 = E (enable), 0x80000 = D (disable), taking
@@ -1043,14 +1742,20 @@ class SPULifter:
                 # publish THAT register as the return PC: SPU_RET publishes r0,
                 # and spu_drain_call restarts dispatch when pc != return_pc.
                 if tgt_reg != "0":
-                    return f"{_ied}SPU_RET_REG(ctx, {tgt_reg});"
-                return f"{_ied}SPU_RET(ctx);"
+                    return f"{_ied}{self._flush()}SPU_RET_REG(ctx, {tgt_reg});"
+                return f"{_ied}{self._flush()}SPU_RET(ctx);"
             # Computed indirect tail: set pc + trampoline to the dispatcher, unwind.
-            return (f"{_ied}ctx->pc = {g(tgt_reg)}._u32[0]; "
+            if self.local_ib_lut and not self.reloc:
+                if not _ied:
+                    return (f"if (__builtin_expect(({gu32(tgt_reg)} & SPU_LS_MASK) == 0x{func.start_addr:X}u && !ctx->int_enable, 1)) "
+                            f"goto loc_{func.start_addr:08X}; "
+                            f"{self._flush()}SPU_LOCAL_IB(ctx, {gu32(tgt_reg)});")
+                return f"{_ied}{self._flush()}SPU_LOCAL_IB(ctx, {gu32(tgt_reg)});"
+            return (f"{_ied}{self._flush()}ctx->pc = {gu32(tgt_reg)}; "
                     f"g_spu_trampoline_fn = spu_indirect_branch; return;")
         # iret: interrupt return -> branch to the saved interrupt PC (SRR0).
         if mn == "iret":
-            return (f"{_ied}ctx->pc = ctx->srr0; "
+            return (f"{_ied}{self._flush()}ctx->pc = ctx->srr0; "
                     "g_spu_trampoline_fn = spu_indirect_branch; return;")
         if mn in ("bisl",):
             # `bisl rt, ra`: rt = link, ra = TARGET. The disassembler emits BOTH
@@ -1066,7 +1771,7 @@ class SPULifter:
             # here and its `bi $r0` returns via host return.
             # read the target BEFORE writing the link: rt may be the same register as ra
             rs, rr = ("const int32_t _rd = ctx->reloc_delta; ", " ctx->reloc_delta = _rd;") if self.reloc else ("", "")
-            return (f"{{ uint32_t _tg = {g(tgt_reg)}._u32[0]; {g(link_rt)} = spu_link({self._pc((addr + 4) & 0x3FFFC)}); "
+            return (f"{{ uint32_t _tg = {gu32(tgt_reg)}; {g(link_rt)} = spu_link({self._pc((addr + 4) & 0x3FFFC)}); "
                     f"int32_t _si = (int32_t)ctx->image_id; {rs}"
                     f"{_drain_ret_open(self._pc((addr + 4) & 0x3FFFC))}"
                     f"{_ied}ctx->pc = _tg; ctx->host_depth++; "
@@ -1077,9 +1782,9 @@ class SPULifter:
             link_rt = insn.raw & 0x7F            # rt = link
             tgt_reg = (insn.raw >> 7) & 0x7F     # ra = target (the disassembler's last operand is rb, not the target)
             # read the target before writing the link: rt may alias ra
-            return (f"{{ uint32_t _tg = {g(tgt_reg)}._u32[0]; {g(link_rt)} = spu_link({self._pc((addr + 4) & 0x3FFFC)}); "
+            return (f"{{ uint32_t _tg = {gu32(tgt_reg)}; {g(link_rt)} = spu_link({self._pc((addr + 4) & 0x3FFFC)}); "
                     f"if ((ctx->event_status & ctx->event_mask) != 0) {{ "
-                    f"{_ied}ctx->pc = _tg; "
+                    f"{_ied}{self._flush()}ctx->pc = _tg; "
                     f"g_spu_trampoline_fn = spu_indirect_branch; return; }} }}")
         # biz/binz/bihz/bihnz: ops[0] = condition reg, ops[1] = target reg.
         if mn in ("biz", "binz", "bihz", "bihnz"):
@@ -1093,9 +1798,16 @@ class SPULifter:
             if (tgt_reg == "0" and addr not in self.bi_r0_jump) \
                     or addr in self.link_return:
                 if tgt_reg != "0":
-                    return f"if ({cond}) {{ {_ied}SPU_RET_REG(ctx, {tgt_reg}); }}"
-                return f"if ({cond}) {{ {_ied}SPU_RET(ctx); }}"
-            return (f"if ({cond}) {{ {_ied}ctx->pc = {g(tgt_reg)}._u32[0]; "
+                    return f"if ({cond}) {{ {_ied}{self._flush()}SPU_RET_REG(ctx, {tgt_reg}); }}"
+                return f"if ({cond}) {{ {_ied}{self._flush()}SPU_RET(ctx); }}"
+            if self.local_ib_lut and not self.reloc:
+                if not _ied:
+                    return (f"if ({cond}) {{ "
+                            f"if (__builtin_expect(({gu32(tgt_reg)} & SPU_LS_MASK) == 0x{func.start_addr:X}u && !ctx->int_enable, 1)) "
+                            f"goto loc_{func.start_addr:08X}; "
+                            f"{self._flush()}SPU_LOCAL_IB(ctx, {gu32(tgt_reg)}); }}")
+                return f"if ({cond}) {{ {_ied}{self._flush()}SPU_LOCAL_IB(ctx, {gu32(tgt_reg)}); }}"
+            return (f"if ({cond}) {{ {_ied}{self._flush()}ctx->pc = {gu32(tgt_reg)}; "
                     f"g_spu_trampoline_fn = spu_indirect_branch; return; }}")
 
         # hint-for-branch: pure performance hint, safe to drop
@@ -1113,8 +1825,8 @@ class SPULifter:
     # ------------------------------------------------------------------ #
     def _cond(self, mn: str, reg: str) -> str:
         """Condition expression on preferred slot for conditional branches."""
-        word = f"ctx->gpr[{reg}]._u32[0]"
-        half = f"ctx->gpr[{reg}]._u16[0]"   # preferred halfword = BE bytes 2-3 = LOW half of native _u32[0]
+        word = self._g_u32(reg)
+        half = self._g_u16(reg)   # preferred halfword = BE bytes 2-3 = LOW half of native _u32[0]
         table = {
             "brz": f"{word} == 0",      "brnz": f"{word} != 0",
             "brhz": f"{half} == 0",     "brhnz": f"{half} != 0",
@@ -1133,7 +1845,7 @@ class SPULifter:
         # drain has nothing to do on this step, else hand the target to the
         # trampoline and unwind so the enclosing SPU_DRAIN re-enters (no
         # host-stack growth either way; SPU_DIRECT, spu_context.h).
-        return (f"{{ SPU_DIRECT(ctx, {self._pc(tgt)}, {self.prefix}spu_func_{tgt:08X}); }}")
+        return (f"{{ {self._flush()}SPU_DIRECT(ctx, {self._pc(tgt)}, {self.prefix}spu_func_{tgt:08X}); }}")
 
     # ------------------------------------------------------------------ #
     def emit_header(self) -> str:
@@ -1155,11 +1867,50 @@ class SPULifter:
 
     def emit_source(self,header_name: str) -> str:
         lines = [SOURCE_PREAMBLE.format(header_name=header_name), ""]
+        use_local_lut = bool(
+            self.local_ib_lut
+            and not self.reloc
+            and self.functions
+            and any("SPU_LOCAL_IB(" in b for f in self.functions for b in f.body_lines)
+        )
+        if use_local_lut:
+            lut_min = min(f.start_addr & 0x3FFFC for f in self.functions)
+            lut_max = max(f.start_addr & 0x3FFFC for f in self.functions)
+            lut_end = min(0x40000, ((lut_max + 4) + 0xFFF) & ~0xFFF)
+            min_chk = f"_ibpc >= 0x{lut_min:X}u && " if lut_min > 0 else ""
+            lines.extend([
+                "typedef void (*spu_local_fn_t)(spu_context*);",
+                f"static spu_local_fn_t s_local_ib_lut[0x{lut_end:X}u >> 2];",
+                "#ifdef SPU_DIRECT_TAILCALLS",
+                "#define SPU_LOCAL_IB(ctx, TARGET_PC) do { \\",
+                "    const uint32_t _ibpc = (uint32_t)(TARGET_PC) & SPU_LS_MASK; \\",
+                "    (ctx)->pc = _ibpc; \\",
+                "    if (__builtin_expect(g_spu_direct > 0, 1) && \\",
+                f"        {min_chk}_ibpc < 0x{lut_end:X}u && \\",
+                "        _ibpc != (ctx)->drain_ret_pc && (ctx)->steps && \\",
+                "        !g_spu_stack_reset_hint[(_ibpc >> 2) & 1023u] && \\",
+                "        !((ctx)->int_enable && ((ctx)->event_status & (ctx)->event_mask))) { \\",
+                "        spu_local_fn_t _ibfn = s_local_ib_lut[_ibpc >> 2]; \\",
+                "        if (__builtin_expect(_ibfn != 0, 1)) \\",
+                "            __attribute__((musttail)) return _ibfn(ctx); \\",
+                "    } \\",
+                "    g_spu_trampoline_fn = spu_indirect_branch; \\",
+                "    return; \\",
+                "} while (0)",
+                "#else",
+                "#define SPU_LOCAL_IB(ctx, TARGET_PC) do { \\",
+                "    (ctx)->pc = (uint32_t)(TARGET_PC); \\",
+                "    g_spu_trampoline_fn = spu_indirect_branch; \\",
+                "    return; \\",
+                "} while (0)",
+                "#endif",
+                "",
+            ])
         weak = "__attribute__((weak)) " if getattr(self, "weak_emit", False) else ""
         for f in self.functions:
             lines.append(f"void {weak}{f.name}(spu_context* ctx) {{")
             for b in f.body_lines:
-                lines.append(b if b.endswith(":") else f"    {b}")
+                lines.append(b if (b.endswith(":") or b.startswith("#")) else f"    {b}")
             lines.append("}")
             lines.append("")
 
@@ -1192,8 +1943,11 @@ class SPULifter:
         lines.append("};")
         lines.append("")
         lines.append(f"void {self.prefix}spu_recomp_register(void) {{")
-        lines.append("    for (const spu_func_entry* e = spu_function_table; e->func; ++e)")
+        lines.append("    for (const spu_func_entry* e = spu_function_table; e->func; ++e) {")
         lines.append("        spu_register_function(e->addr, e->func);")
+        if use_local_lut:
+            lines.append(f"        if (e->addr < 0x{lut_end:X}u) s_local_ib_lut[e->addr >> 2] = e->func;")
+        lines.append("    }")
         lines.append("}")
         lines.append("")
         return "\n".join(lines)
@@ -1268,8 +2022,25 @@ def main() -> None:
                         "address per load: lift once at --base, and offset every "
                         "pc-derived address by ctx->reloc_delta at run time (register "
                         "with spu_overlay_register_region_reloc).")
+    p.add_argument("--local-ib-lut", action="store_true",
+                   help="Emit a unit-local PC->fn LUT and self-loop goto fast-path "
+                        "for indirect branches (bi/biz/...) when SPU_DIRECT_TAILCALLS is set.")
     p.add_argument("--max-group-insns", type=int, default=4000,
                    help="Cap on instructions per merged group (keeps clang fast).")
+    p.add_argument("--copy-simplify", dest="copy_simplify", action="store_true",
+                   default=argparse.SUPPRESS,
+                   help="Enable identity-copy / zero-idiom simplification.")
+    p.add_argument("--no-copy-simplify", dest="copy_simplify", action="store_false",
+                   default=argparse.SUPPRESS,
+                   help="Disable identity-copy / zero-idiom simplification (default).")
+    p.set_defaults(copy_simplify=False)
+    p.add_argument("--local-regs", choices=["none", "scalar", "selective", "all"],
+                   default="none",
+                   help="Loop local register promotion mode: none (default Variant A / Etapa 1A), "
+                        "scalar (_sN only, Variant B), selective (small non-merged "
+                        "loops without ro_vec, Variant C), or all.")
+    p.add_argument("--max-selective-vecs", type=int, default=8,
+                   help="Max written u128 locals allowed under --local-regs selective.")
     p.add_argument("--force-indirect", default="",
                    help="Comma-separated `bi $rN` addresses to emit as GENERIC "
                         "indirect dispatch, overriding the link-register-return "
@@ -1394,6 +2165,10 @@ def main() -> None:
 
     lifter = SPULifter(trace=args.trace, prefix=args.symbol_prefix)
     lifter.reloc = args.reloc
+    lifter.local_ib_lut = args.local_ib_lut
+    lifter.copy_simplify = args.copy_simplify
+    lifter.local_regs = args.local_regs
+    lifter.max_selective_vecs = args.max_selective_vecs
     lifter.bi_r0_jump = compute_bi_r0_jumps(insns, bounds)
     if lifter.bi_r0_jump:
         print(f"  {len(lifter.bi_r0_jump)} `bi $r0` computed-jump site(s) "

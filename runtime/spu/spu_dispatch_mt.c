@@ -14,6 +14,7 @@
  * image-23 cri hack, lookup miss diagnostics) falls back to the full resolver.
  */
 #include "spu_context.h"
+#include "spu_edge_probe.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -61,6 +62,9 @@ void spu_indirect_branch_mt(spu_context* ctx)
         spu_dispatch_fn fn = ctx->resident_ovl ? spu_lookup(pc, ctx->resident_ovl) : 0;
         if (!fn) fn = spu_lookup(pc, ctx->image_id);
         if (fn) {
+            if (__builtin_expect(g_spu_edge_probe_enabled, 0)) {
+                spu_edge_probe_on_dispatch(ctx, pc);
+            }
             ctx->pc = pc;
             __attribute__((musttail)) return fn(ctx);
         }

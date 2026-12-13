@@ -481,6 +481,69 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
     r = _mm_or_si128(r, spec);
     u128 out; memcpy(&out, &r, 16); return out;
 }
+/* Single-source shufb (ra == rb): eliminates the second pshufb + blendv. */
+static inline __attribute__((always_inline)) u128 spu_shufb1(u128 a, u128 c) {
+    __m128i A, C; memcpy(&A, &a, 16); memcpy(&C, &c, 16);
+    const __m128i idx = _mm_xor_si128(_mm_and_si128(C, _mm_set1_epi8((char)0x8F)), _mm_set1_epi8(0x03));
+    const __m128i r = _mm_shuffle_epi8(A, idx);
+    const __m128i spec_lut = _mm_setr_epi8(
+        0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,
+        (char)0xFF, (char)0xFF, (char)0x80, (char)0x80);
+    const __m128i spec = _mm_shuffle_epi8(spec_lut, _mm_and_si128(_mm_srli_epi16(C, 4), _mm_set1_epi8(0x0F)));
+    u128 out; __m128i res = _mm_or_si128(r, spec); memcpy(&out, &res, 16); return out;
+}
+/* Pre-decoded shuffle plans for loop/function-invariant shufb control masks.
+ * Eliminates mask bit-twiddling and vpblendvb on every shufb inside loops. */
+typedef struct {
+    __m128i idx_a;
+    __m128i idx_b;
+    __m128i spec;
+} spu_shuf_plan;
+typedef struct {
+    __m128i idx;
+    __m128i spec;
+} spu_shuf_plan1;
+static inline __attribute__((always_inline)) spu_shuf_plan spu_shuf_prep(u128 c) {
+    __m128i C; memcpy(&C, &c, 16);
+    const __m128i base = _mm_xor_si128(_mm_and_si128(C, _mm_set1_epi8((char)0x8F)), _mm_set1_epi8(0x03));
+    const __m128i fromb = _mm_and_si128(_mm_slli_epi16(C, 3), _mm_set1_epi8((char)0x80));
+    const __m128i spec_lut = _mm_setr_epi8(
+        0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,
+        (char)0xFF, (char)0xFF, (char)0x80, (char)0x80);
+    spu_shuf_plan p;
+    p.idx_a = _mm_or_si128(base, fromb);
+    p.idx_b = _mm_or_si128(base, _mm_xor_si128(fromb, _mm_set1_epi8((char)0x80)));
+    p.spec = _mm_shuffle_epi8(spec_lut, _mm_and_si128(_mm_srli_epi16(C, 4), _mm_set1_epi8(0x0F)));
+    return p;
+}
+static inline __attribute__((always_inline)) spu_shuf_plan1 spu_shuf_prep1(u128 c) {
+    __m128i C; memcpy(&C, &c, 16);
+    const __m128i spec_lut = _mm_setr_epi8(
+        0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,
+        (char)0xFF, (char)0xFF, (char)0x80, (char)0x80);
+    spu_shuf_plan1 p;
+    p.idx = _mm_xor_si128(_mm_and_si128(C, _mm_set1_epi8((char)0x8F)), _mm_set1_epi8(0x03));
+    p.spec = _mm_shuffle_epi8(spec_lut, _mm_and_si128(_mm_srli_epi16(C, 4), _mm_set1_epi8(0x0F)));
+    return p;
+}
+static inline __attribute__((always_inline)) u128 spu_shufb_p(u128 a, u128 b, const spu_shuf_plan* p) {
+    __m128i A, B; memcpy(&A, &a, 16); memcpy(&B, &b, 16);
+    const __m128i r = _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(A, p->idx_a),
+                                                _mm_shuffle_epi8(B, p->idx_b)),
+                                   p->spec);
+    u128 out; memcpy(&out, &r, 16); return out;
+}
+static inline __attribute__((always_inline)) u128 spu_shufb1_from_p(u128 a, const spu_shuf_plan* p) {
+    __m128i A; memcpy(&A, &a, 16);
+    const __m128i idx = _mm_and_si128(p->idx_a, p->idx_b);
+    const __m128i r = _mm_or_si128(_mm_shuffle_epi8(A, idx), p->spec);
+    u128 out; memcpy(&out, &r, 16); return out;
+}
+static inline __attribute__((always_inline)) u128 spu_shufb1_p(u128 a, const spu_shuf_plan1* p) {
+    __m128i A; memcpy(&A, &a, 16);
+    const __m128i r = _mm_or_si128(_mm_shuffle_epi8(A, p->idx), p->spec);
+    u128 out; memcpy(&out, &r, 16); return out;
+}
 #elif defined(__ARM_NEON)
 #include <arm_neon.h>
 /* NEON version: tbl over the 32-byte {a,b} concatenation. SPU byte P lives at
@@ -549,6 +612,16 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
     return r;
 }
 #define spu_shufb_ref spu_shufb
+#endif
+#if !defined(__SSE4_1__)
+typedef struct { u128 c; } spu_shuf_plan;
+typedef struct { u128 c; } spu_shuf_plan1;
+static inline u128 spu_shufb1(u128 a, u128 c) { return spu_shufb(a, a, c); }
+static inline spu_shuf_plan spu_shuf_prep(u128 c) { spu_shuf_plan p; p.c = c; return p; }
+static inline spu_shuf_plan1 spu_shuf_prep1(u128 c) { spu_shuf_plan1 p; p.c = c; return p; }
+static inline u128 spu_shufb_p(u128 a, u128 b, const spu_shuf_plan* p) { return spu_shufb(a, b, p->c); }
+static inline u128 spu_shufb1_from_p(u128 a, const spu_shuf_plan* p) { return spu_shufb(a, a, p->c); }
+static inline u128 spu_shufb1_p(u128 a, const spu_shuf_plan1* p) { return spu_shufb(a, a, p->c); }
 #endif
 
 /* ---- shift / rotate immediate (word lanes) ---- */
@@ -2008,6 +2081,32 @@ static inline u128 spu_cflts(u128 a, int i8)   { return spu_cflts_ref(a, i8); }
 static inline u128 spu_cfltu(u128 a, int i8)   { return spu_cfltu_ref(a, i8); }
 static inline u128 spu_csflt(u128 a, int i8)   { return spu_csflt_ref(a, i8); }
 static inline u128 spu_cuflt(u128 a, int i8)   { return spu_cuflt_ref(a, i8); }
+#endif
+
+/* Fused reciprocal / reciprocal-sqrt estimate + interpolation pairs:
+ * Cell SPU uses `frsqest + fi` (or `frest + fi`) as a single ~12-bit
+ * estimate operation. Under SPU_FAST_FP on SSE/x86, native rsqrtps / rcpps
+ * (with finite FLT_MAX clamping and SPU sign conventions) replaces the LUT
+ * gather + integer bit-packing + interpolation chain. */
+#if defined(SPU_FAST_FP) && defined(__SSE__) && !defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
+#include <xmmintrin.h>
+static inline __attribute__((always_inline)) u128 spu_frsqest_fi(u128 a) {
+    const __m128 x = _mm_loadu_ps(a._f32);
+    const __m128 ax = _mm_andnot_ps(_mm_set1_ps(-0.0f), x);
+    const __m128 r = _mm_min_ps(_mm_rsqrt_ps(ax), _mm_set1_ps(3.402823466e+38f));
+    u128 out; _mm_storeu_ps(out._f32, r); return out;
+}
+static inline __attribute__((always_inline)) u128 spu_frest_fi(u128 a) {
+    const __m128 x = _mm_loadu_ps(a._f32);
+    const __m128 sign = _mm_and_ps(x, _mm_set1_ps(-0.0f));
+    const __m128 ax = _mm_andnot_ps(_mm_set1_ps(-0.0f), x);
+    const __m128 mag = _mm_min_ps(_mm_rcp_ps(ax), _mm_set1_ps(3.402823466e+38f));
+    const __m128 r = _mm_or_ps(mag, sign);
+    u128 out; _mm_storeu_ps(out._f32, r); return out;
+}
+#else
+static inline u128 spu_frsqest_fi(u128 a) { return spu_fi(a, spu_frsqest(a)); }
+static inline u128 spu_frest_fi(u128 a)   { return spu_fi(a, spu_frest(a)); }
 #endif
 
 /* ---- Phase 3: sign extension ----

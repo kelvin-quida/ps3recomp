@@ -2163,9 +2163,14 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
         t_spurs_scheduler_write = 0;   /* the module's own writes are requests */
         ReleaseSRWLockExclusive(&si->lock);
         LARGE_INTEGER spu_t0 = {0}, spu_t1 = {0};
+        extern volatile int g_spu_edge_probe_enabled;
+        extern void spu_edge_probe_pm_begin(int pm_image_id);
+        extern void spu_edge_probe_pm_end(void);
         if (s_spurs_perf > 0) QueryPerformanceCounter(&spu_t0);
+        if (__builtin_expect(g_spu_edge_probe_enabled, 0)) spu_edge_probe_pm_begin(slot->image_id);
         spu_run_policy_module(slot->fn, slot->image_id, slot->pm, slot->pm_size,
                               slot->data, slot->wid, slot->ea, slot->spu_num);
+        if (__builtin_expect(g_spu_edge_probe_enabled, 0)) spu_edge_probe_pm_end();
         if (s_spurs_perf > 0) {
             QueryPerformanceCounter(&spu_t1);
             __atomic_fetch_add(&s_spurs_busy_qpc, (unsigned long long)(spu_t1.QuadPart - spu_t0.QuadPart), __ATOMIC_RELAXED);

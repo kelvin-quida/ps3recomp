@@ -19,6 +19,7 @@
 #include "spu_interp.h"    /* spu_lifted_fn / spu_lifted_lookup -- defined below */
 #include "ps3emu/ps3_ftrace.h"
 #include "spu_overlay_residency.h"
+#include "spu_edge_probe.h"
 #include <stdint.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -812,6 +813,12 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                       m[0],m[1],m[2],m[3], m[4],m[5],m[6],m[7], m[8],m[9],m[10],m[11], m[12],m[13],m[14],m[15]);
           } }
         if (!llar_fast) spu_lockline_unlock();
+        if (__builtin_expect(g_spu_edge_probe_enabled, 0)) {
+            spu_edge_probe_mod_atomic(ctx, cmd);
+            if (spu_edge_probe_in_job()) {
+                spu_edge_probe_on_atomic(ctx, cmd, ea, lsa, ls, ls, ctx->atomic_stat);
+            }
+        }
         /* SPU_LLARWATCH=<hex EA>: every GETLLAR of that line, with the LSA it
          * used and the first word as it lands in BOTH places.
          *
@@ -869,12 +876,17 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
           } }
         return 1;
 
-    case MFC_PUTLLC_CMD:
+    case MFC_PUTLLC_CMD: {
         g_spu_putllc_count++;   /* run-scoped delta read by the PM flow trace */
         { extern uint32_t g_barrier_sync_watch;
           uint32_t b = g_barrier_sync_watch;
           if (b && (ea & ~127u) == (b & ~127u)) g_spu_putllc_sync_hit++; }
+        const int _edge_cap = (__builtin_expect(g_spu_edge_probe_enabled, 0) && spu_edge_probe_in_job());
+        uint8_t _edge_before[MFC_ATOMIC_LINE];
         spu_lockline_lock();
+        if (_edge_cap) {
+            memcpy(_edge_before, mem, MFC_ATOMIC_LINE);
+        }
         if (ctx->resv_valid && ctx->resv_ea == ea &&
             memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) == 0) {
             { extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
@@ -966,15 +978,29 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         ctx->resv_valid = 0;                           /* reservation consumed */
         spu_coh_live_end(ctx);
         spu_lockline_unlock();
+        if (__builtin_expect(g_spu_edge_probe_enabled, 0)) {
+            spu_edge_probe_mod_atomic(ctx, cmd);
+        }
+        if (_edge_cap) {
+            uint8_t _edge_after[MFC_ATOMIC_LINE];
+            memcpy(_edge_after, (ctx->atomic_stat == 0) ? ls : mem, MFC_ATOMIC_LINE);
+            spu_edge_probe_on_atomic(ctx, cmd, ea, lsa, _edge_before, _edge_after, ctx->atomic_stat);
+        }
         if (ctx->atomic_stat == 0) {
             spu_taskset_line_committed(ea & ~127u);
             if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
         }
         return 1;
+    }
 
     case MFC_PUTLLUC_CMD:
-    case MFC_PUTQLLUC_CMD:
+    case MFC_PUTQLLUC_CMD: {
+        const int _edge_cap = (__builtin_expect(g_spu_edge_probe_enabled, 0) && spu_edge_probe_in_job());
+        uint8_t _edge_before[MFC_ATOMIC_LINE];
         spu_lockline_lock();
+        if (_edge_cap) {
+            memcpy(_edge_before, mem, MFC_ATOMIC_LINE);
+        }
         { extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
           spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC"); }
         memcpy(mem, ls, MFC_ATOMIC_LINE);              /* unconditional store */
@@ -987,9 +1013,16 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         ctx->resv_valid = 0; ctx->atomic_stat = 2;   /* PUTLLUC complete */
         spu_coh_live_end(ctx);
         spu_lockline_unlock();
+        if (__builtin_expect(g_spu_edge_probe_enabled, 0)) {
+            spu_edge_probe_mod_atomic(ctx, cmd);
+        }
+        if (_edge_cap) {
+            spu_edge_probe_on_atomic(ctx, cmd, ea, lsa, _edge_before, ls, ctx->atomic_stat);
+        }
         spu_taskset_line_committed(ea & ~127u);
         if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
         return 1;
+    }
 
     default:
         return 0;
@@ -1046,7 +1079,31 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
          * not the plain GET/PUT the DMA engine would do. */
         if (channel == MFC_Cmd && spu_mfc_atomic(ctx, v))
             return;
-        mfc_channel_write(mfc_for(ctx), ctx, channel, v);
+        if (__builtin_expect(g_spu_edge_probe_enabled, 0) &&
+            channel == MFC_Cmd) {
+            uint32_t _ea = ctx->mfc_eal;
+            uint32_t _lsa = ctx->mfc_lsa;
+            uint32_t _sz = ctx->mfc_size;
+            uint32_t _tag = ctx->mfc_tag;
+            int _in_edge = spu_edge_probe_in_job();
+            spu_edge_probe_mod_dma(ctx, v, _ea, _sz);
+            if (_in_edge) {
+                extern uint8_t* vm_base;
+                const uint8_t* _gbefore = NULL;
+                uint32_t _c = v & 0xFFu;
+                if ((_c >= 0x20u && _c <= 0x22u) && _sz > 0 && _sz <= 256u &&
+                    vm_base && mfc_ea_range_committed(_ea, _sz)) {
+                    _gbefore = vm_base + _ea;
+                }
+                spu_edge_probe_on_mfc_pre(ctx, v, _ea, _lsa, _sz, _tag, _gbefore);
+                mfc_channel_write(mfc_for(ctx), ctx, channel, v);
+                spu_edge_probe_on_mfc_post(ctx, v, _ea, _lsa, _sz, _tag);
+            } else {
+                mfc_channel_write(mfc_for(ctx), ctx, channel, v);
+            }
+        } else {
+            mfc_channel_write(mfc_for(ctx), ctx, channel, v);
+        }
         /* MFC tag-status-update EVENT producer (channel-stall milestone). Our
          * DMA completes synchronously, so the instant the program arms tag
          * notification (MFC_WrTagUpdate with a non-zero mode = any/all), the
@@ -1997,6 +2054,9 @@ void spu_overlay_register_region(uint32_t content_ea, uint32_t span, int image_i
     if (!span || span > SPU_LS_SIZE || s_ovl_src_count >= SPU_OVL_SRC_MAX) return;
     spu_overlay_register_source(content_ea, image_id);
     s_ovl_src[s_ovl_src_count - 1].span = span;
+    if (image_id == SPU_EDGE_OVERLAY_ID) {
+        spu_edge_probe_init();
+    }
 }
 
 /* And for position-independent code the title copies to a different LS address at each
@@ -3186,6 +3246,9 @@ void spu_indirect_branch(spu_context* ctx)
                   s_dumped = 1; } } }
     }
     if (fn) {
+        if (__builtin_expect(g_spu_edge_probe_enabled, 0)) {
+            spu_edge_probe_on_dispatch(ctx, ctx->pc & SPU_LS_MASK);
+        }
         spu_check_stack_reset(ctx, fn);
         /* MUSTTAIL: a guest loop that iterates through an indirect branch (the
          * Bink decoder's per-command dispatch does) must not grow the host
@@ -3280,6 +3343,9 @@ void spu_indirect_branch(spu_context* ctx)
      * WWS jobmanager writes a save/restore stub above its static
      * image and calls it). Interpret the live LS bytes; on success the next
      * branch re-enters lifted code via the trampoline. */
+    if (__builtin_expect(g_spu_edge_probe_enabled, 0)) {
+        spu_edge_probe_on_dispatch(ctx, ctx->pc & SPU_LS_MASK);
+    }
     if (spu_smc_microstep(ctx))
         return;
     /* Cap the unresolved-branch log PER IMAGE: a global cap let one noisy

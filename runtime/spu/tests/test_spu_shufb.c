@@ -24,8 +24,20 @@ int main(void)
             printf("test_spu_shufb: MISMATCH at iteration %d\n", it);
             return 1;
         }
+        spu_shuf_plan p = spu_shuf_prep(c);
+        spu_shuf_plan1 p1 = spu_shuf_prep1(c);
+        u128 y1 = spu_shufb_ref(a, a, c);
+        u128 x1 = spu_shufb1(a, c);
+        u128 xp = spu_shufb_p(a, b, &p);
+        u128 x1fp = spu_shufb1_from_p(a, &p);
+        u128 x1p = spu_shufb1_p(a, &p1);
+        if (memcmp(&x1, &y1, 16) || memcmp(&xp, &y, 16) ||
+            memcmp(&x1fp, &y1, 16) || memcmp(&x1p, &y1, 16)) {
+            printf("test_spu_shufb: plan/shufb1 MISMATCH at iteration %d\n", it);
+            return 1;
+        }
     }
-    puts("test_spu_shufb: ok (200000 random cases)");
+    puts("test_spu_shufb: ok (200000 random cases across shufb/shufb1/plans)");
     return 0;
 #endif
 }

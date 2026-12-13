@@ -101,7 +101,12 @@ class MergeChunkInterrupts(unittest.TestCase):
 
     def test_merged_entry_checks_for_pending_interrupt(self):
         merged = self.body(lift(True), 0)
-        self.assertIn('loc_00000004:\n    ' + self.CHECK, merged)
+        pattern = (
+            r'loc_00000004:\n    '
+            r'if \(__builtin_expect\(ctx->int_enable && \(ctx->event_status & ctx->event_mask\), 0\)\) '
+            r'\{ (?:_FLUSH_GPRS\(\); )?ctx->pc = 0x4; g_spu_trampoline_fn = spu_func_00000004; return; \}'
+        )
+        self.assertRegex(merged, pattern)
         self.assertIn('goto loc_00000004;', merged)
 
     def test_unmerged_output_has_no_entry_check(self):
