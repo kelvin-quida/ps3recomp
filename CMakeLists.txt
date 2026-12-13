@@ -427,9 +427,15 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
         target_compile_options(ps3recomp_runtime PUBLIC -msse4.1)
     endif()
     check_c_compiler_flag(-mavx2 PS3RECOMP_HAS_MAVX2)
+    check_c_compiler_flag(-mf16c PS3RECOMP_HAS_MF16C)
     if(PS3RECOMP_HAS_MAVX2 AND WIN32)
-        set_source_files_properties(libs/video/rsx_d3d12_backend.c PROPERTIES
-            COMPILE_OPTIONS "-mavx2;-mfma")
+        if(PS3RECOMP_HAS_MF16C)
+            set_source_files_properties(libs/video/rsx_d3d12_backend.c PROPERTIES
+                COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+        else()
+            set_source_files_properties(libs/video/rsx_d3d12_backend.c PROPERTIES
+                COMPILE_OPTIONS "-mavx2;-mfma")
+        endif()
     endif()
 elseif(MSVC)
     # Real cl.exe -- clang-cl reports its id as Clang and is handled above.

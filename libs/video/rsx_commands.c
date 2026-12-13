@@ -52,8 +52,32 @@ static rsx_backend* s_backend = NULL;
  * register after each drain so those waits (cellGcmFinish / wait-label) unblock. */
 u32 g_rsx_last_reference = 0;
 
+static int rsx_coalesce_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("RSX_NO_COALESCE") ? 0 : 1;
+    return on;
+}
+static int s_pend_draw = 0;   /* 0=none, 1=draw_arrays, 2=draw_indexed */
+static u32 s_pend_prim = 0, s_pend_first = 0, s_pend_count = 0;
+
+static void rsx_flush_pending_draw(void)
+{
+    const int kind = s_pend_draw;
+    if (!kind) return;
+    const u32 prim = s_pend_prim, first = s_pend_first, count = s_pend_count;
+    s_pend_draw = 0;
+    if (!s_backend) return;
+    if (kind == 1 && s_backend->draw_arrays)
+        s_backend->draw_arrays(s_backend->userdata, prim, first, count);
+    else if (kind == 2 && s_backend->draw_indexed)
+        s_backend->draw_indexed(s_backend->userdata, prim, first, count);
+}
+
 void rsx_set_backend(rsx_backend* backend)
 {
+    if (s_pend_draw && s_backend) rsx_flush_pending_draw();
+    s_pend_draw = 0;
     s_backend = backend;
 }
 
@@ -68,6 +92,7 @@ rsx_backend* rsx_get_backend(void)
 
 void rsx_state_init(rsx_state* state)
 {
+    s_pend_draw = 0;
     memset(state, 0, sizeof(rsx_state));
     /* RSX reset value for the constant vertex attributes is (0,0,0,1); a zeroed
      * struct would leave w at 0. */
@@ -455,6 +480,7 @@ static inline void rsx_vp_const_word(rsx_state* state, u32 reg_offset, u32 data)
  * and while RSX_TRACE is on. */
 int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
 {
+    if (s_pend_draw) rsx_flush_pending_draw();
     static int tr = -1;
     if (tr < 0) tr = getenv("RSX_TRACE") ? 1 : 0;
     if (tr || !count) return 0;
@@ -493,6 +519,12 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     { static int _rt=-1; if(_rt<0){ const char* e=getenv("RSX_TRACE");
         _rt = e ? (atoi(e) > 1 ? atoi(e) : 250) : 0; }
       if(_rt){ static int _m=0; if(PS3_LOG_FIRST(_m, _rt)) fprintf(stderr,"[rsxm] method=0x%04X data=0x%08X\n", method, data); } }
+    if (s_pend_draw &&
+        method != NV4097_DRAW_ARRAYS &&
+        method != NV4097_DRAW_INDEX_ARRAY &&
+        method != NV4097_SET_BEGIN_END) {
+        rsx_flush_pending_draw();
+    }
     /* Vertex-program constants and microcode are most of a frame's method
      * stream (God of War HD: about 140k constant vec4s and 70k microcode
      * headers a second), and their handlers sat behind every check below.
@@ -942,6 +974,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
 
     /* Draw */
     if (method == NV4097_SET_BEGIN_END) {
+        rsx_flush_pending_draw();
         if (data != 0) {
             state->primitive_type = data;
             state->in_begin_end = 1;
@@ -1023,6 +1056,21 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
             }
         }
         ps3_ms("rsx:draw_arrays");
+        if (rsx_coalesce_on() && state->in_begin_end) {
+            if (s_pend_draw == 1 && s_pend_prim == state->primitive_type &&
+                s_pend_first + s_pend_count == first &&
+                s_pend_count + count <= 1048576u) {
+                s_pend_count += count;
+                return 0;
+            }
+            rsx_flush_pending_draw();
+            s_pend_draw  = 1;
+            s_pend_prim  = state->primitive_type;
+            s_pend_first = first;
+            s_pend_count = count;
+            return 0;
+        }
+        rsx_flush_pending_draw();
         if (s_backend && s_backend->draw_arrays)
             s_backend->draw_arrays(s_backend->userdata, state->primitive_type, first, count);
         return 0;
@@ -1157,6 +1205,21 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         u32 count = ((data >> 24) & 0xFF) + 1;
         { static int _d=0; if (PS3_LOG_FIRST(_d, 8)) fprintf(stderr, "[RSX] DRAW_INDEX_ARRAY prim=%u first=%u count=%u idxoff=0x%X dma=0x%X\n", state->primitive_type, first, count, state->index_array_offset, state->index_array_dma); }
         ps3_ms("rsx:draw_indexed");
+        if (rsx_coalesce_on() && state->in_begin_end) {
+            if (s_pend_draw == 2 && s_pend_prim == state->primitive_type &&
+                s_pend_first + s_pend_count == first &&
+                s_pend_count + count <= 1048576u) {
+                s_pend_count += count;
+                return 0;
+            }
+            rsx_flush_pending_draw();
+            s_pend_draw  = 2;
+            s_pend_prim  = state->primitive_type;
+            s_pend_first = first;
+            s_pend_count = count;
+            return 0;
+        }
+        rsx_flush_pending_draw();
         if (s_backend && s_backend->draw_indexed)
             s_backend->draw_indexed(s_backend->userdata, state->primitive_type,
                                     first, count);

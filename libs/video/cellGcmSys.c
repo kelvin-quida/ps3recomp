@@ -837,6 +837,19 @@ void cellGcmSetFlipMode(u32 mode)
 }
 
 /* NID: 0xC44D8F34 */
+static int gcm_perf_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("PERF"); v = (e && atoi(e) != 0) ? 1 : 0; }
+    return v;
+}
+static u64 s_gprof_drain_ns = 0;
+static u64 s_gprof_wait_ns = 0;
+static u32 s_gprof_drain_calls = 0;
+static u32 s_gprof_flip_wait = 0;
+static u32 s_gprof_flip_notdue = 0;
+static u32 s_gprof_flips_done = 0;
+
 void cellGcmSetWaitFlip(void)
 {
     /* Block until the pending flip completes (the present thread marks it done
@@ -847,6 +860,7 @@ void cellGcmSetWaitFlip(void)
     __declspec(dllimport) void __stdcall Sleep(unsigned long);
 #endif  /* elsewhere: runtime/platform/win32_compat.h */
     for (int i = 0; i < 64 && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING; i++) {
+        if (gcm_perf_on()) __atomic_fetch_add(&s_gprof_flip_wait, 1u, __ATOMIC_RELAXED);
         if (s_flip_pacing != 0) gcm_flip_adaptive_poll();
         Sleep(1);
     }
@@ -891,6 +905,8 @@ u32 cellGcmGetFlipStatus(void)
           fprintf(stderr, "[FLIP] GetFlipStatus -> %u (0=DONE 1=WAITING)%c",
                   s_flip_status, 10); }
     if (s_flip_pacing != 0) gcm_flip_adaptive_poll();
+    if (gcm_perf_on() && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING)
+        __atomic_fetch_add(&s_gprof_flip_wait, 1u, __ATOMIC_RELAXED);
     return s_flip_status;
 }
 
@@ -968,9 +984,22 @@ static void gcm_flip_adaptive_poll(void)
     const u64 now = s_flip_clock();
     FLIP_LOCK();
     const int due = !s_flip_done_any || now - s_flip_done_ns >= GCM_FLIP_PERIOD_NS;
-    const int complete = due && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING && gcm_flip_executed_take();
-    if (complete) { s_flip_tick_seq = s_flip_req_seq; s_flip_done_ns = now; s_flip_done_any = 1; }
+    const int waiting = (s_flip_status == CELL_GCM_FLIP_STATUS_WAITING);
+    const int not_due = (!due && waiting);
+    const int complete = due && waiting && gcm_flip_executed_take();
+    if (complete) {
+        s_flip_tick_seq = s_flip_req_seq;
+        if (s_flip_done_any && (now - s_flip_done_ns) < (GCM_FLIP_PERIOD_NS * 2ull))
+            s_flip_done_ns += GCM_FLIP_PERIOD_NS;
+        else
+            s_flip_done_ns = now;
+        s_flip_done_any = 1;
+    }
     FLIP_UNLOCK();
+    if (gcm_perf_on()) {
+        if (not_due)  __atomic_fetch_add(&s_gprof_flip_notdue, 1u, __ATOMIC_RELAXED);
+        if (complete) __atomic_fetch_add(&s_gprof_flips_done, 1u, __ATOMIC_RELAXED);
+    }
     if (!complete) return;
     GCM_PENDING_SET(2);
     if (++s_flip_adaptive_completions % 600ull == 0)
@@ -1174,7 +1203,10 @@ void cellGcmTickFlip(void)
     const int waiting = s_flip_status == CELL_GCM_FLIP_STATUS_WAITING && gcm_flip_executed_take();
     if (waiting) { s_flip_tick_seq = s_flip_req_seq; s_last_flip_time = ps3_system_time_us(); }
     FLIP_UNLOCK();
-    if (waiting) GCM_PENDING_SET(2);
+    if (waiting) {
+        if (gcm_perf_on()) __atomic_fetch_add(&s_gprof_flips_done, 1u, __ATOMIC_RELAXED);
+        GCM_PENDING_SET(2);
+    }
 }
 
 /* Drain the game's GCM FIFO into the RSX backend. Called from the present thread
@@ -2376,9 +2408,11 @@ void cellGcm_fifo_kick_wait(unsigned ms)
 {
     static int on = -1;
     if (on < 0) { const char* e = getenv("GCM_FIFO_KICK"); on = (e && *e == '0') ? 0 : 1; }
+    const u64 t0 = gcm_perf_on() ? get_timestamp_ns() : 0;
     HANDLE ev = on ? (HANDLE)cellGcm_fifo_kick_event() : NULL;
     if (ev) WaitForSingleObject(ev, ms);
     else    Sleep(ms);
+    if (t0) __atomic_fetch_add(&s_gprof_wait_ns, get_timestamp_ns() - t0, __ATOMIC_RELAXED);
 }
 
 
@@ -2521,6 +2555,7 @@ void cellGcm_rsx_process_fifo(void)
 {
     wprof_note_walker();
     g_gcm_drain_tid = GetCurrentThreadId();
+    const u64 gprof_t0 = gcm_perf_on() ? get_timestamp_ns() : 0;
     const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
     AcquireSRWLockExclusive(&s_gcm_fifo_lock);
     gcm_report_clock* rc = gcm_report_clock_get();
@@ -2534,6 +2569,22 @@ void cellGcm_rsx_process_fifo(void)
             ps3_ft_span(PS3_FT_DRAIN, 0, s_ft_sema_t0 ? 1u : 0u, 0, ft_t0, t1);
     }
     if (s_flip_pacing != 0) gcm_flip_adaptive_poll();
+    if (gprof_t0) {
+        __atomic_fetch_add(&s_gprof_drain_ns, get_timestamp_ns() - gprof_t0, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s_gprof_drain_calls, 1u, __ATOMIC_RELAXED);
+    }
+}
+
+void cellGcm_gprof_take(u64* drain_ns, u64* wait_ns, u32* drain_calls,
+                        u32* vblank_now, u32* flip_wait, u32* flip_notdue, u32* flips_done)
+{
+    if (drain_ns)    *drain_ns    = __atomic_exchange_n(&s_gprof_drain_ns, 0ull, __ATOMIC_RELAXED);
+    if (wait_ns)     *wait_ns     = __atomic_exchange_n(&s_gprof_wait_ns, 0ull, __ATOMIC_RELAXED);
+    if (drain_calls) *drain_calls = __atomic_exchange_n(&s_gprof_drain_calls, 0u, __ATOMIC_RELAXED);
+    if (vblank_now)  *vblank_now  = s_vblank_count;
+    if (flip_wait)   *flip_wait   = __atomic_exchange_n(&s_gprof_flip_wait, 0u, __ATOMIC_RELAXED);
+    if (flip_notdue) *flip_notdue = __atomic_exchange_n(&s_gprof_flip_notdue, 0u, __ATOMIC_RELAXED);
+    if (flips_done)  *flips_done  = __atomic_exchange_n(&s_gprof_flips_done, 0u, __ATOMIC_RELAXED);
 }
 
 /* The methods rsx_process_method acts on beyond its own rsx_state: the notify

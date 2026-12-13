@@ -147,6 +147,13 @@ int rsx_vp_decompile_compact_ex(
     const u8* ucode, u32 max_bytes, u32 vtex_mask, u32 input_mask,
     char* out, u32 out_size);
 
+/* GPU vertex-fetch variant: omits VSInput and fetches enabled/used vertex
+ * attributes inside the vertex shader from ByteAddressBuffer (t20) using
+ * per-draw descriptors in cbuffer GPUVtxDesc (b2) and SV_VertexID. */
+int rsx_vp_decompile_gpufetch(
+    const u8* ucode, u32 max_bytes, u32 vtex_mask, u32 input_mask,
+    char* out, u32 out_size);
+
 /* User clip planes. RSX vertex programs write the six clip distances into
  * o5.yzw and o6.yzw (o5.x is fog, o6.x the point size); which planes count,
  * and which side of each is kept, is NV4097_SET_USER_CLIP_PLANE_CONTROL

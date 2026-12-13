@@ -600,6 +600,7 @@ SPU_GATE int g_wws_read_probe = 0;
 SPU_GATE int g_spu_ls_rdiag   = -1;  /* any read diagnostic armed (see above)   */
 SPU_GATE int g_spu_ls_wdiag   = -1;  /* any write diagnostic armed              */
 SPU_GATE int g_spu_wws_probe  = -1;  /* SPU_WWS_PROBE: the WWS buffer/code logs */
+#if !defined(SPU_FAST_FP) || defined(SPU_LS_DIAG)
 static inline int spu_ls_wws_probe_on(void)
 {
     if (g_spu_wws_probe < 0) g_spu_wws_probe = getenv("SPU_WWS_PROBE") ? 1 : 0;
@@ -654,14 +655,21 @@ static SPU_NOINLINE_COLD void spu_ls_read_diag(const spu_context* ctx, uint32_t 
                       ctx->gpr[0]._u32[0] & SPU_LS_MASK);
     g_spu_ls_rdiag = g_spu_ls_probe || spu_ls_wws_probe_on() || g_spu_ls_watch_n != 0;
 }
+#endif
 
 static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
 {
     u128 v;
+#if !defined(SPU_FAST_FP) || defined(SPU_LS_DIAG)
     if (__builtin_expect(g_spu_ls_rdiag != 0, 0))
         spu_ls_read_diag(ctx, lsa);
+#endif
     lsa &= SPU_LS_MASK & ~0xFu;
+#if defined(SPU_FAST_FP) && !defined(SPU_RAW_LS)
+    const uint8_t* p = &ctx->ls_store[lsa];
+#else
     const uint8_t* p = &ctx->ls[lsa];
+#endif
 #if defined(__ARM_NEON)
     vst1q_u8(v._u8, vrev32q_u8(vld1q_u8(p)));     /* ldr q; rev32 */
 #elif SPU_LS_VEC
@@ -683,6 +691,7 @@ static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
     return v;
 }
 
+#if !defined(SPU_FAST_FP) || defined(SPU_LS_DIAG)
 static SPU_NOINLINE_COLD void spu_ls_write_probe_pre(spu_context* ctx, uint32_t lsa, u128 val)
 {
     if (lsa == 0x1320 && ctx->image_id == 2 && ctx->policy_mode) {
@@ -756,11 +765,16 @@ static SPU_NOINLINE_COLD void spu_ls_write_diag(spu_context* ctx, uint32_t lsa, 
         spu_ls_write_probe_smc(ctx, lsa, p);
     g_spu_ls_wdiag = spu_ls_wws_probe_on() || g_spu_smc_watch || g_spu_ls_watch_n != 0;
 }
+#endif
 
 static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
 {
     lsa &= SPU_LS_MASK & ~0xFu;
+#if defined(SPU_FAST_FP) && !defined(SPU_RAW_LS)
+    uint8_t* p = &ctx->ls_store[lsa];
+#else
     uint8_t* p = &ctx->ls[lsa];
+#endif
 #if defined(__ARM_NEON)
     vst1q_u8(p, vrev32q_u8(vld1q_u8(val._u8)));   /* rev32; str q */
 #elif SPU_LS_VEC
@@ -779,8 +793,10 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
         p[i*4 + 3] = (uint8_t)w;
     }
 #endif
+#if !defined(SPU_FAST_FP) || defined(SPU_LS_DIAG)
     if (__builtin_expect(g_spu_ls_wdiag != 0, 0))
         spu_ls_write_diag(ctx, lsa, val);
+#endif
 }
 
 /* ---------------------------------------------------------------------------

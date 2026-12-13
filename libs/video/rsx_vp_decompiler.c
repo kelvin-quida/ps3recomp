@@ -281,7 +281,7 @@ int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
 
 static int rsx_vp_decompile_impl(
     const u8* ucode, u32 max_bytes, u32 vtex_mask, int compact_inputs,
-    u32 input_mask, char* out, u32 out_size);
+    u32 input_mask, int gpu_fetch, char* out, u32 out_size);
 
 int rsx_vp_decompile(const u8* ucode, u32 max_bytes, char* out, u32 out_size)
 {
@@ -292,7 +292,7 @@ int rsx_vp_decompile_ex(const u8* ucode, u32 max_bytes, u32 vtex_mask,
                         char* out, u32 out_size)
 {
     return rsx_vp_decompile_impl(
-        ucode, max_bytes, vtex_mask, 0, 0xFFFFu, out, out_size);
+        ucode, max_bytes, vtex_mask, 0, 0xFFFFu, 0, out, out_size);
 }
 
 int rsx_vp_decompile_compact_ex(
@@ -307,12 +307,27 @@ int rsx_vp_decompile_compact_ex(
     else
         input_mask = analysis.input_mask;
     return rsx_vp_decompile_impl(
-        ucode, max_bytes, vtex_mask, 1, input_mask, out, out_size);
+        ucode, max_bytes, vtex_mask, 1, input_mask, 0, out, out_size);
+}
+
+int rsx_vp_decompile_gpufetch(
+    const u8* ucode, u32 max_bytes, u32 vtex_mask, u32 input_mask,
+    char* out, u32 out_size)
+{
+    rsx_vp_input_analysis analysis;
+    if (rsx_vp_analyze_inputs(ucode, max_bytes, &analysis) < 0 ||
+        !analysis.exact ||
+        (analysis.input_mask & ~(input_mask & 0xFFFFu)) != 0)
+        input_mask = 0xFFFFu;
+    else
+        input_mask = analysis.input_mask;
+    return rsx_vp_decompile_impl(
+        ucode, max_bytes, vtex_mask, 1, input_mask, 1, out, out_size);
 }
 
 static int rsx_vp_decompile_impl(
     const u8* ucode, u32 max_bytes, u32 vtex_mask, int compact_inputs,
-    u32 input_mask, char* out, u32 out_size)
+    u32 input_mask, int gpu_fetch, char* out, u32 out_size)
 {
     if (!ucode || !out || out_size < 256) return -1;
 
@@ -587,28 +602,30 @@ static int rsx_vp_decompile_impl(
 
     /* ---- assemble full shader ---- */
     Out o = { out, out_size, 0, 0 };
-    if (!compact_inputs) {
-        emit(&o,
-            /* All 16 RSX vertex attributes arrive as float4 (the harness
-             * fetches and converts them on the CPU). */
-            "struct VSInput {\n"
-            "    float4 a0:ATTR0;  float4 a1:ATTR1;  float4 a2:ATTR2;  float4 a3:ATTR3;\n"
-            "    float4 a4:ATTR4;  float4 a5:ATTR5;  float4 a6:ATTR6;  float4 a7:ATTR7;\n"
-            "    float4 a8:ATTR8;  float4 a9:ATTR9;  float4 a10:ATTR10; float4 a11:ATTR11;\n"
-            "    float4 a12:ATTR12; float4 a13:ATTR13; float4 a14:ATTR14; float4 a15:ATTR15;\n"
-            "};\n");
-    } else {
-        emit(&o, "struct VSInput {\n");
-        if (!(input_mask & 0xFFFFu))
-            emit(&o, "    uint vertex_id:SV_VertexID;\n");
-        for (u32 attr = 0; attr < 16; attr++) {
-            if (!(input_mask & (1u << attr))) continue;
-            char declaration[64];
-            snprintf(declaration, sizeof(declaration),
-                     "    float4 a%u:ATTR%u;\n", attr, attr);
-            emit(&o, declaration);
+    if (!gpu_fetch) {
+        if (!compact_inputs) {
+            emit(&o,
+                /* All 16 RSX vertex attributes arrive as float4 (the harness
+                 * fetches and converts them on the CPU). */
+                "struct VSInput {\n"
+                "    float4 a0:ATTR0;  float4 a1:ATTR1;  float4 a2:ATTR2;  float4 a3:ATTR3;\n"
+                "    float4 a4:ATTR4;  float4 a5:ATTR5;  float4 a6:ATTR6;  float4 a7:ATTR7;\n"
+                "    float4 a8:ATTR8;  float4 a9:ATTR9;  float4 a10:ATTR10; float4 a11:ATTR11;\n"
+                "    float4 a12:ATTR12; float4 a13:ATTR13; float4 a14:ATTR14; float4 a15:ATTR15;\n"
+                "};\n");
+        } else {
+            emit(&o, "struct VSInput {\n");
+            if (!(input_mask & 0xFFFFu))
+                emit(&o, "    uint vertex_id:SV_VertexID;\n");
+            for (u32 attr = 0; attr < 16; attr++) {
+                if (!(input_mask & (1u << attr))) continue;
+                char declaration[64];
+                snprintf(declaration, sizeof(declaration),
+                         "    float4 a%u:ATTR%u;\n", attr, attr);
+                emit(&o, declaration);
+            }
+            emit(&o, "};\n");
         }
-        emit(&o, "};\n");
     }
     emit(&o,
         "struct VSOutput {\n"
@@ -651,24 +668,128 @@ static int rsx_vp_decompile_impl(
         emit(&o, decl);
     }
 
-    emit(&o, "VSOutput main(VSInput input) {\n");
-    if (!compact_inputs) {
+    if (gpu_fetch) {
         emit(&o,
-            "    float4 v[16];\n"
-            "    v[0]=input.a0;  v[1]=input.a1;  v[2]=input.a2;  v[3]=input.a3;\n"
-            "    v[4]=input.a4;  v[5]=input.a5;  v[6]=input.a6;  v[7]=input.a7;\n"
-            "    v[8]=input.a8;  v[9]=input.a9;  v[10]=input.a10; v[11]=input.a11;\n"
-            "    v[12]=input.a12; v[13]=input.a13; v[14]=input.a14; v[15]=input.a15;\n");
-    } else {
-        emit(&o,
+            "cbuffer GPUVtxDesc : register(b2) {\n"
+            "    uint4 gf_attr[16];\n"
+            "    float4 gf_def[16];\n"
+            "};\n"
+            "ByteAddressBuffer gf_raw : register(t20);\n"
+            "uint gf_u8(uint addr) {\n"
+            "    uint w = gf_raw.Load(addr & ~3u);\n"
+            "    return (w >> ((addr & 3u) * 8u)) & 0xFFu;\n"
+            "}\n"
+            "uint gf_be16(uint addr) {\n"
+            "    uint a = addr & ~3u;\n"
+            "    uint sh = (addr & 3u) * 8u;\n"
+            "    uint w0 = gf_raw.Load(a);\n"
+            "    uint le;\n"
+            "    if (sh <= 16u) {\n"
+            "        le = (w0 >> sh) & 0xFFFFu;\n"
+            "    } else {\n"
+            "        uint w1 = gf_raw.Load(a + 4u);\n"
+            "        le = ((w0 >> 24u) & 0xFFu) | ((w1 & 0xFFu) << 8u);\n"
+            "    }\n"
+            "    return ((le & 0xFFu) << 8u) | (le >> 8u);\n"
+            "}\n"
+            "uint gf_be32(uint addr) {\n"
+            "    uint a = addr & ~3u;\n"
+            "    uint sh = (addr & 3u) * 8u;\n"
+            "    uint w = gf_raw.Load(a);\n"
+            "    if (sh != 0u) {\n"
+            "        uint w1 = gf_raw.Load(a + 4u);\n"
+            "        w = (w >> sh) | (w1 << (32u - sh));\n"
+            "    }\n"
+            "    return ((w & 0xFFu) << 24u) | ((w & 0xFF00u) << 8u) |\n"
+            "           ((w >> 8u) & 0xFF00u) | ((w >> 24u) & 0xFFu);\n"
+            "}\n"
+            "float4 gf_fetch(uint ai, uint vid) {\n"
+            "    uint4 desc = gf_attr[ai];\n"
+            "    uint p = desc.y;\n"
+            "    uint type = (p >> 12u) & 15u;\n"
+            "    if (type == 0u) return gf_def[ai];\n"
+            "    uint stride = p & 0xFFFu;\n"
+            "    uint sz = (p >> 16u) & 15u;\n"
+            "    uint fm = (p >> 20u) & 3u;\n"
+            "    uint ei;\n"
+            "    if (fm == 0u) ei = vid;\n"
+            "    else { uint fq = max(desc.z, 1u); ei = (fm == 1u) ? (vid / fq) : (vid % fq); }\n"
+            "    uint addr = desc.x + (ei - desc.w) * stride;\n"
+            "    float4 res = gf_def[ai];\n"
+            "    if (type == 1u) {\n"
+            "        if (sz >= 1u) res.x = (float)((int)(gf_be16(addr + 0u) << 16u) >> 16) * (1.0 / 32767.0);\n"
+            "        if (sz >= 2u) res.y = (float)((int)(gf_be16(addr + 2u) << 16u) >> 16) * (1.0 / 32767.0);\n"
+            "        if (sz >= 3u) res.z = (float)((int)(gf_be16(addr + 4u) << 16u) >> 16) * (1.0 / 32767.0);\n"
+            "        if (sz >= 4u) res.w = (float)((int)(gf_be16(addr + 6u) << 16u) >> 16) * (1.0 / 32767.0);\n"
+            "    } else if (type == 2u) {\n"
+            "        if (sz >= 1u) res.x = asfloat(gf_be32(addr + 0u));\n"
+            "        if (sz >= 2u) res.y = asfloat(gf_be32(addr + 4u));\n"
+            "        if (sz >= 3u) res.z = asfloat(gf_be32(addr + 8u));\n"
+            "        if (sz >= 4u) res.w = asfloat(gf_be32(addr + 12u));\n"
+            "    } else if (type == 3u) {\n"
+            "        if (sz >= 1u) res.x = f16tof32(gf_be16(addr + 0u));\n"
+            "        if (sz >= 2u) res.y = f16tof32(gf_be16(addr + 2u));\n"
+            "        if (sz >= 3u) res.z = f16tof32(gf_be16(addr + 4u));\n"
+            "        if (sz >= 4u) res.w = f16tof32(gf_be16(addr + 6u));\n"
+            "    } else if (type == 4u) {\n"
+            "        if (sz >= 1u) res.x = (float)gf_u8(addr + 0u) * (1.0 / 255.0);\n"
+            "        if (sz >= 2u) res.y = (float)gf_u8(addr + 1u) * (1.0 / 255.0);\n"
+            "        if (sz >= 3u) res.z = (float)gf_u8(addr + 2u) * (1.0 / 255.0);\n"
+            "        if (sz >= 4u) res.w = (float)gf_u8(addr + 3u) * (1.0 / 255.0);\n"
+            "    } else if (type == 5u) {\n"
+            "        if (sz >= 1u) res.x = (float)((int)(gf_be16(addr + 0u) << 16u) >> 16);\n"
+            "        if (sz >= 2u) res.y = (float)((int)(gf_be16(addr + 2u) << 16u) >> 16);\n"
+            "        if (sz >= 3u) res.z = (float)((int)(gf_be16(addr + 4u) << 16u) >> 16);\n"
+            "        if (sz >= 4u) res.w = (float)((int)(gf_be16(addr + 6u) << 16u) >> 16);\n"
+            "    } else if (type == 6u) {\n"
+            "        uint w = gf_be32(addr);\n"
+            "        int cx = (int)(w << 21u) >> 21;\n"
+            "        int cy = (int)(w << 10u) >> 21;\n"
+            "        int cz = (int)w >> 22;\n"
+            "        res = float4((float)cx * (1.0 / 1023.0), (float)cy * (1.0 / 1023.0), (float)cz * (1.0 / 511.0), 1.0);\n"
+            "    } else if (type == 7u) {\n"
+            "        if (sz >= 1u) res.x = (float)gf_u8(addr + 0u);\n"
+            "        if (sz >= 2u) res.y = (float)gf_u8(addr + 1u);\n"
+            "        if (sz >= 3u) res.z = (float)gf_u8(addr + 2u);\n"
+            "        if (sz >= 4u) res.w = (float)gf_u8(addr + 3u);\n"
+            "    } else {\n"
+            "        if (sz >= 1u) res.x = asfloat(gf_be32(addr + 0u));\n"
+            "        if (sz >= 2u) res.y = asfloat(gf_be32(addr + 4u));\n"
+            "        if (sz >= 3u) res.z = asfloat(gf_be32(addr + 8u));\n"
+            "        if (sz >= 4u) res.w = asfloat(gf_be32(addr + 12u));\n"
+            "    }\n"
+            "    return res;\n"
+            "}\n"
+            "VSOutput main(uint sv_vid : SV_VertexID) {\n"
             "    float4 v[16];\n"
             "    [unroll] for (int _k=0;_k<16;_k++) v[_k]=float4(0,0,0,1);\n");
         for (u32 attr = 0; attr < 16; attr++) {
             if (!(input_mask & (1u << attr))) continue;
             char assignment[64];
             snprintf(assignment, sizeof(assignment),
-                     "    v[%u]=input.a%u;\n", attr, attr);
+                     "    v[%u] = gf_fetch(%uu, sv_vid);\n", attr, attr);
             emit(&o, assignment);
+        }
+    } else {
+        emit(&o, "VSOutput main(VSInput input) {\n");
+        if (!compact_inputs) {
+            emit(&o,
+                "    float4 v[16];\n"
+                "    v[0]=input.a0;  v[1]=input.a1;  v[2]=input.a2;  v[3]=input.a3;\n"
+                "    v[4]=input.a4;  v[5]=input.a5;  v[6]=input.a6;  v[7]=input.a7;\n"
+                "    v[8]=input.a8;  v[9]=input.a9;  v[10]=input.a10; v[11]=input.a11;\n"
+                "    v[12]=input.a12; v[13]=input.a13; v[14]=input.a14; v[15]=input.a15;\n");
+        } else {
+            emit(&o,
+                "    float4 v[16];\n"
+                "    [unroll] for (int _k=0;_k<16;_k++) v[_k]=float4(0,0,0,1);\n");
+            for (u32 attr = 0; attr < 16; attr++) {
+                if (!(input_mask & (1u << attr))) continue;
+                char assignment[64];
+                snprintf(assignment, sizeof(assignment),
+                         "    v[%u]=input.a%u;\n", attr, attr);
+                emit(&o, assignment);
+            }
         }
     }
     emit(&o,

@@ -36,6 +36,11 @@ extern "C" {
 #include <intrin.h>
 #include <windows.h>   /* SwitchToThread */
 static volatile long g_lockline = 0;
+static int s_llar_perf = -1;
+static unsigned long long s_llar_calls = 0;
+static unsigned long long s_llar_cont = 0;
+static unsigned long long s_llar_sleeps = 0;
+static unsigned long long s_llar_wait_qpc = 0;
 /* Test-and-test-and-set: spin on a plain read (no cache-line ping-pong) with a
  * pause, and yield after a long wait. The bare exchange loop let GH3's four
  * idle job-policy pollers saturate the line and delay every other SPU atomic
@@ -50,25 +55,69 @@ static volatile long g_lockline = 0;
 void spu_lockline_lock(void)
 {
     static int s_sleep = -1;
+    if (s_llar_perf < 0) { const char* e = getenv("PERF"); s_llar_perf = (e && atoi(e) != 0) ? 1 : 0; }
+    if (!s_llar_perf) {
+        unsigned spins = 0, rounds = 0;
+        while (_InterlockedExchange(&g_lockline, 1)) {
+            if (s_sleep < 0) { const char* e = getenv("SPU_LOCKLINE_SLEEP"); s_sleep = !(e && e[0] == '0'); }
+            do {
+                _mm_pause();
+                if (++spins >= 4096) {
+                    spins = 0;
+                    if (rounds++ < 6 || !s_sleep) SwitchToThread(); else Sleep(1);
+                }
+            } while (g_lockline);
+        }
+        return;
+    }
+    __atomic_fetch_add(&s_llar_calls, 1ull, __ATOMIC_RELAXED);
+    if (!_InterlockedExchange(&g_lockline, 1)) return;
+    __atomic_fetch_add(&s_llar_cont, 1ull, __ATOMIC_RELAXED);
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
     unsigned spins = 0, rounds = 0;
-    while (_InterlockedExchange(&g_lockline, 1)) {
+    do {
         if (s_sleep < 0) { const char* e = getenv("SPU_LOCKLINE_SLEEP"); s_sleep = !(e && e[0] == '0'); }
         do {
             _mm_pause();
             if (++spins >= 4096) {
                 spins = 0;
-                if (rounds++ < 6 || !s_sleep) SwitchToThread(); else Sleep(1);
+                if (rounds++ < 6 || !s_sleep) { SwitchToThread(); }
+                else { __atomic_fetch_add(&s_llar_sleeps, 1ull, __ATOMIC_RELAXED); Sleep(1); }
             }
         } while (g_lockline);
-    }
+    } while (_InterlockedExchange(&g_lockline, 1));
+    QueryPerformanceCounter(&t1);
+    __atomic_fetch_add(&s_llar_wait_qpc, (unsigned long long)(t1.QuadPart - t0.QuadPart), __ATOMIC_RELAXED);
 }
 void spu_lockline_unlock(void) { _InterlockedExchange(&g_lockline, 0); }
+void spu_coh_gprof_take(unsigned long long* calls, unsigned long long* cont,
+                        unsigned long long* sleeps, double* wait_sec)
+{
+    static double s_qpc_inv = 0.0;
+    if (s_qpc_inv == 0.0) {
+        LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+        s_qpc_inv = f.QuadPart > 0 ? (1.0 / (double)f.QuadPart) : 0.0;
+    }
+    if (calls)    *calls    = __atomic_exchange_n(&s_llar_calls, 0ull, __ATOMIC_RELAXED);
+    if (cont)     *cont     = __atomic_exchange_n(&s_llar_cont, 0ull, __ATOMIC_RELAXED);
+    if (sleeps)   *sleeps   = __atomic_exchange_n(&s_llar_sleeps, 0ull, __ATOMIC_RELAXED);
+    if (wait_sec) *wait_sec = (double)__atomic_exchange_n(&s_llar_wait_qpc, 0ull, __ATOMIC_RELAXED) * s_qpc_inv;
+}
 #elif defined(_WIN32)
 /* Non-MSVC Windows keeps the plain spin, without a pthread dependency. */
 #include <stdatomic.h>
 static atomic_flag g_lockline = ATOMIC_FLAG_INIT;
 void spu_lockline_lock(void)   { while (atomic_flag_test_and_set_explicit(&g_lockline, memory_order_acquire)) { } }
 void spu_lockline_unlock(void) { atomic_flag_clear_explicit(&g_lockline, memory_order_release); }
+void spu_coh_gprof_take(unsigned long long* calls, unsigned long long* cont,
+                        unsigned long long* sleeps, double* wait_sec)
+{
+    if (calls) *calls = 0;
+    if (cont) *cont = 0;
+    if (sleeps) *sleeps = 0;
+    if (wait_sec) *wait_sec = 0.0;
+}
 #else
 #include <pthread.h>
 #include <time.h>
@@ -115,6 +164,14 @@ void spu_lockline_lock(void)
     if (pthread_mutex_lock(&g_lockline)) abort();
 }
 void spu_lockline_unlock(void) { if (pthread_mutex_unlock(&g_lockline)) abort(); }
+void spu_coh_gprof_take(unsigned long long* calls, unsigned long long* cont,
+                        unsigned long long* sleeps, double* wait_sec)
+{
+    if (calls) *calls = 0;
+    if (cont) *cont = 0;
+    if (sleeps) *sleeps = 0;
+    if (wait_sec) *wait_sec = 0.0;
+}
 #endif
 
 /* ===========================================================================

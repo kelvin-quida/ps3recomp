@@ -2135,11 +2135,19 @@ static void spurs_wake_all(struct SpursInst* si)
     for (u32 sn = 0; sn < si->nspus && sn < 6u; sn++) WakeAllConditionVariable(&si->slots[sn].wake);
 }
 
+static int s_spurs_perf = -1;
+static unsigned long long s_spurs_busy_qpc = 0;
+static unsigned long long s_spurs_runs = 0;
+
 static DWORD WINAPI spurs_pm_worker(LPVOID p)
 {
     struct SpursPmSlot* slot = (struct SpursPmSlot*)p;
     ps3_thread_name("spurs pm");
     struct SpursInst* si = slot->instance;
+    if (s_spurs_perf < 0) {
+        const char* e = getenv("PERF");
+        s_spurs_perf = (e && atoi(e) != 0) ? 1 : 0;
+    }
 #ifdef _WIN32
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
 #endif
@@ -2154,8 +2162,15 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
         if (si->stopping && !slot->busy) break;
         t_spurs_scheduler_write = 0;   /* the module's own writes are requests */
         ReleaseSRWLockExclusive(&si->lock);
+        LARGE_INTEGER spu_t0 = {0}, spu_t1 = {0};
+        if (s_spurs_perf > 0) QueryPerformanceCounter(&spu_t0);
         spu_run_policy_module(slot->fn, slot->image_id, slot->pm, slot->pm_size,
                               slot->data, slot->wid, slot->ea, slot->spu_num);
+        if (s_spurs_perf > 0) {
+            QueryPerformanceCounter(&spu_t1);
+            __atomic_fetch_add(&s_spurs_busy_qpc, (unsigned long long)(spu_t1.QuadPart - spu_t0.QuadPart), __ATOMIC_RELAXED);
+            __atomic_fetch_add(&s_spurs_runs, 1ull, __ATOMIC_RELAXED);
+        }
         extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls;
         unsigned polls = g_spurs_pm_polls;
         AcquireSRWLockExclusive(&si->lock);
@@ -2173,6 +2188,19 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
     ReleaseSRWLockExclusive(&si->lock);
     ps3_tprof_thread_exit();
     return 0;
+}
+
+void cellSpurs_gprof_take(double* busy_sec, unsigned long long* runs,
+                          unsigned long long* idle_wakes)
+{
+    static double s_qpc_inv = 0.0;
+    if (s_qpc_inv == 0.0) {
+        LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+        s_qpc_inv = f.QuadPart > 0 ? (1.0 / (double)f.QuadPart) : 0.0;
+    }
+    if (busy_sec)   *busy_sec   = (double)__atomic_exchange_n(&s_spurs_busy_qpc, 0ull, __ATOMIC_RELAXED) * s_qpc_inv;
+    if (runs)       *runs       = __atomic_exchange_n(&s_spurs_runs, 0ull, __ATOMIC_RELAXED);
+    if (idle_wakes) *idle_wakes = __atomic_exchange_n(&s_spurs_idle_worker_wakes, 0ull, __ATOMIC_RELAXED);
 }
 
 /* Lock-free preemption check called from SPURS_PM_SELECT_WORKLOAD_LS.
