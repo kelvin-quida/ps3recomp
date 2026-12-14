@@ -277,7 +277,8 @@ typedef struct {
 typedef struct {
     ID3D12Resource*       res;
     ID3D12Resource*       up;          /* init-upload staging (kept alive) */
-    u32                   off, w, h;   /* raw RSX offset + dims */
+    u32                   off, w, h;   /* raw RSX offset + guest dims */
+    u32                   rw, rh;      /* host D3D12 resource dims (scaled) */
     u32                   dxgi;        /* DXGI_FORMAT of the resource */
     D3D12_RESOURCE_STATES st;          /* tracked resource state */
     u32                   write_gen;   /* bumped by every clear/draw into this RT */
@@ -315,6 +316,7 @@ typedef struct {
 typedef struct {
     ID3D12Resource*       res;
     u32                   off, w, h;
+    u32                   gw, gh;      /* guest level-0 dims */
     u32                   dxgi;
     u32                   levels;
     D3D12_RESOURCE_STATES st;
@@ -331,6 +333,7 @@ typedef struct {
 typedef struct {
     ID3D12Resource*       res;         /* R24G8_TYPELESS: a D24S8 DSV and two SRVs */
     u32                   off, w, h;
+    u32                   rw, rh;      /* host D3D12 resource dims (scaled) */
     D3D12_RESOURCE_STATES st;
     int                   cleared;     /* initialised to 1.0/0 on first use */
     u32                   gen;         /* bumped by every draw or clear that writes it */
@@ -469,6 +472,10 @@ typedef struct {
     HWND hwnd;
     u32  width;
     u32  height;
+    u32  guest_width;
+    u32  guest_height;
+    u32  res_num;
+    u32  res_den;
     int  window_closed;
 
     /* D3D12 core */
@@ -669,18 +676,55 @@ static ID3D12Resource* s_screen_copy = NULL;
  * binding themselves are confirmed working -- SUBVP_DBG shows the 512x512 and
  * 256x256 regions captured and handed to fp 0x5DB81/0x5EA81/0x5EF81/0x5E381. */
 #define SUBVP_SLOTS 4
-static struct { ID3D12Resource* res; u32 x, y, w, h; u64 last_frame; } s_subvp[SUBVP_SLOTS];
+static struct { ID3D12Resource* res; u32 x, y, w, h; u32 sx, sy, sw, sh; u64 last_frame; } s_subvp[SUBVP_SLOTS];
 static int s_subvp_n = 0;
+
+static u32 gcd_u32(u32 a, u32 b)
+{
+    while (b) { u32 t = a % b; a = b; b = t; }
+    return a ? a : 1u;
+}
+
+static int rsx_should_scale_rt(u32 w, u32 h)
+{
+    return s_d3d.res_den > 0u && s_d3d.res_num != s_d3d.res_den && w >= 32u && h >= 32u;
+}
+
+static u32 rsx_scale_axis(u32 v)
+{
+    if (s_d3d.res_den == 0u || s_d3d.res_num == s_d3d.res_den) return v;
+    u64 sv = ((u64)v * s_d3d.res_num + s_d3d.res_den / 2u) / s_d3d.res_den;
+    return sv ? (u32)sv : 1u;
+}
+
+static void rsx_scale_dims(u32 gw, u32 gh, u32* out_rw, u32* out_rh)
+{
+    if (rsx_should_scale_rt(gw, gh)) {
+        *out_rw = rsx_scale_axis(gw);
+        *out_rh = rsx_scale_axis(gh);
+    } else {
+        *out_rw = gw;
+        *out_rh = gh;
+    }
+}
 
 static void subvp_note(u32 x, u32 y, u32 w, u32 h)
 {
-    if (!w || !h || w > s_d3d.width || h > s_d3d.height) return;
-    if (w == s_d3d.width && h == s_d3d.height) return;      /* full-screen pass */
+    if (!w || !h || w > s_d3d.guest_width || h > s_d3d.guest_height) return;
+    if (w == s_d3d.guest_width && h == s_d3d.guest_height) return;      /* full-screen pass */
+    u32 sx = rsx_scale_axis(x), sy = rsx_scale_axis(y);
+    u32 sw = rsx_scale_axis(w), sh = rsx_scale_axis(h);
     for (int i = 0; i < s_subvp_n; i++)
-        if (s_subvp[i].w == w && s_subvp[i].h == h) { s_subvp[i].x = x; s_subvp[i].y = y; return; }
+        if (s_subvp[i].w == w && s_subvp[i].h == h) {
+            s_subvp[i].x = x; s_subvp[i].y = y;
+            s_subvp[i].sx = sx; s_subvp[i].sy = sy;
+            return;
+        }
     if (s_subvp_n >= SUBVP_SLOTS) return;
     s_subvp[s_subvp_n].x = x; s_subvp[s_subvp_n].y = y;
     s_subvp[s_subvp_n].w = w; s_subvp[s_subvp_n].h = h;
+    s_subvp[s_subvp_n].sx = sx; s_subvp[s_subvp_n].sy = sy;
+    s_subvp[s_subvp_n].sw = sw; s_subvp[s_subvp_n].sh = sh;
     s_subvp[s_subvp_n].res = NULL;
     s_subvp_n++;
 }
@@ -694,11 +738,15 @@ static void subvp_capture(u32 fi)
     if (en < 0) { const char* e = getenv("SUBVP_RTT"); en = e ? atoi(e) : 0; }
     if (!en || !s_d3d.device || !s_subvp_n) return;
     for (int i = 0; i < s_subvp_n; i++) {
+        u32 cw = s_subvp[i].sw ? s_subvp[i].sw : s_subvp[i].w;
+        u32 ch = s_subvp[i].sh ? s_subvp[i].sh : s_subvp[i].h;
+        u32 cx = s_subvp[i].sx;
+        u32 cy = s_subvp[i].sy;
         if (!s_subvp[i].res) {
             D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
             D3D12_RESOURCE_DESC td = {0};
             td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            td.Width = s_subvp[i].w; td.Height = s_subvp[i].h;
+            td.Width = cw; td.Height = ch;
             td.DepthOrArraySize = 1; td.MipLevels = 1;
             td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1;
             td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -725,9 +773,9 @@ static void subvp_capture(u32 fi)
         dstl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dstl.SubresourceIndex = 0;
         srcl.pResource = s_d3d.render_targets[fi];
         srcl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; srcl.SubresourceIndex = 0;
-        D3D12_BOX box; box.left = s_subvp[i].x; box.top = s_subvp[i].y;
-        box.front = 0; box.right = s_subvp[i].x + s_subvp[i].w;
-        box.bottom = s_subvp[i].y + s_subvp[i].h; box.back = 1;
+        D3D12_BOX box; box.left = cx; box.top = cy;
+        box.front = 0; box.right = cx + cw;
+        box.bottom = cy + ch; box.back = 1;
         if (box.right > s_d3d.width)  box.right  = s_d3d.width;
         if (box.bottom > s_d3d.height) box.bottom = s_d3d.height;
         s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dstl, 0, 0, 0, &srcl, &box);
@@ -1102,8 +1150,14 @@ static int init_d3d12(u32 width, u32 height)
          * this DSV is shared by every pass -- with a window-sized depth
          * buffer, draws into larger offscreen RTs (wave's 1920x1080 input
          * image) were silently cropped to the window rect. */
-        depth_desc.Width              = 2048;
-        depth_desc.Height             = 2048;
+        u32 dsv_w = rsx_scale_axis(2048u);
+        u32 dsv_h = rsx_scale_axis(2048u);
+        if (dsv_w < 2048u) dsv_w = 2048u;
+        if (dsv_h < 2048u) dsv_h = 2048u;
+        if (dsv_w < s_d3d.width)  dsv_w = s_d3d.width;
+        if (dsv_h < s_d3d.height) dsv_h = s_d3d.height;
+        depth_desc.Width              = dsv_w;
+        depth_desc.Height             = dsv_h;
         depth_desc.DepthOrArraySize   = 1;
         depth_desc.MipLevels          = 1;
         depth_desc.Format             = DXGI_FORMAT_D24_UNORM_S8_UINT;
@@ -1134,7 +1188,7 @@ static int init_d3d12(u32 width, u32 height)
         s_d3d.device->lpVtbl->CreateDepthStencilView(
             s_d3d.device, s_d3d.depth_buffer, &dsv_desc, dsv_handle);
 
-        printf("[D3D12] Depth buffer created (%ux%u D24S8)\n", width, height);
+        printf("[D3D12] Depth buffer created (%ux%u D24S8)\n", dsv_w, dsv_h);
     }
 
     /* Create command allocators and command list */
@@ -2076,12 +2130,13 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
                 (unsigned long long)s_d3d.frame_count, ndraws, s_d3d.width, s_d3d.height);
         for (int i = 0; i < MAX_OFF_RTS; i++)
             if (s_d3d.off_rt[i].res && s_d3d.off_rt[i].used)
-                fprintf(mf, "offrt[%d] off=0x%08X %ux%u dxgi=%u\n", i, s_d3d.off_rt[i].off,
-                        s_d3d.off_rt[i].w, s_d3d.off_rt[i].h, s_d3d.off_rt[i].dxgi);
+                fprintf(mf, "offrt[%d] off=0x%08X %ux%u (host %ux%u) dxgi=%u\n", i, s_d3d.off_rt[i].off,
+                        s_d3d.off_rt[i].w, s_d3d.off_rt[i].h, s_d3d.off_rt[i].rw, s_d3d.off_rt[i].rh, s_d3d.off_rt[i].dxgi);
         for (int i = 0; i < MAX_OFF_DS; i++)
             if (s_d3d.off_ds[i].res)
-                fprintf(mf, "offds[%d] off=0x%08X %ux%u cleared=%d gen=%u last_frame=%llu\n",
+                fprintf(mf, "offds[%d] off=0x%08X %ux%u (host %ux%u) cleared=%d gen=%u last_frame=%llu\n",
                         i, s_d3d.off_ds[i].off, s_d3d.off_ds[i].w, s_d3d.off_ds[i].h,
+                        s_d3d.off_ds[i].rw, s_d3d.off_ds[i].rh,
                         s_d3d.off_ds[i].cleared, s_d3d.off_ds[i].gen,
                         (unsigned long long)s_d3d.off_ds[i].last_frame);
         fprintf(mf, "--- ops ---\n");
@@ -2230,13 +2285,13 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
         OffRT* r = &s_d3d.off_rt[i];
         if (!r->res || !r->used) continue;
         snprintf(path, sizeof path, "%s/rt_%08X.bmp", dir, r->off);
-        cap_readback_write(r->res, r->w, r->h, r->dxgi, r->st, fi, path);
+        cap_readback_write(r->res, r->rw, r->rh, r->dxgi, r->st, fi, path);
     }
     for (int i = 0; i < MAX_OFF_DS; i++) {
         OffDS* z = &s_d3d.off_ds[i];
         if (!z->res || z->last_frame != s_d3d.frame_count) continue;
         snprintf(path, sizeof path, "%s/ds_%08X.bmp", dir, z->off);
-        cap_readback_write(z->res, z->w, z->h, DXGI_FORMAT_R24_UNORM_X8_TYPELESS, z->st, fi, path);
+        cap_readback_write(z->res, z->rw, z->rh, DXGI_FORMAT_R24_UNORM_X8_TYPELESS, z->st, fi, path);
     }
     printf("[RSXCAP] frame %llu -> %s (%u ops)\n",
            (unsigned long long)s_d3d.frame_count, dir, ndraws);
@@ -3230,6 +3285,51 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     }
     if (unnorm_mask) {
         rsx_fp_apply_unnorm_scale(hlsl, sizeof(hlsl), unnorm_mask, (const u32 (*)[3])unnorm_dim, cube_mask, 0);
+    }
+    if (s_d3d.res_den > 0u && s_d3d.res_num != s_d3d.res_den) {
+        /* Scale WPOS back to guest pixel coordinates via fp_alpha.w (1 / scale). */
+        static const char old_wpos[] =
+            "#define _rsx_wpos(p) float4((p).x + fp_alpha.z, "
+            "(fp_alpha.y != 0.0 ? fp_alpha.y - (p).y : (p).y) + fp_alpha.z, (p).z, (p).w)";
+        static const char new_wpos[] =
+            "#define _rsx_wpos(p) float4(((p).x + fp_alpha.z) * fp_alpha.w, "
+            "(fp_alpha.y != 0.0 ? fp_alpha.y - (p).y * fp_alpha.w : (p).y * fp_alpha.w) + fp_alpha.z * fp_alpha.w, (p).z, (p).w)";
+        char* wp = strstr(hlsl, old_wpos);
+        if (wp) {
+            size_t old_len = sizeof(old_wpos) - 1;
+            size_t new_len = sizeof(new_wpos) - 1;
+            size_t tail = strlen(wp + old_len) + 1;
+            if ((size_t)(wp - hlsl) + new_len + tail <= sizeof(hlsl)) {
+                memmove(wp + new_len, wp + old_len, tail);
+                memcpy(wp, new_wpos, new_len);
+            }
+        }
+        /* Unnormalized shadow samplers divide by guest dims, not scaled GetDimensions(). */
+        if (shadow_units) {
+            for (u32 su = 0; su < 16; su++) {
+                if (!((shadow_units >> su) & 1u) || !shadow[su].enabled || !shadow[su].unnormalized) continue;
+                u32 sw = unnorm_dim[su][0], sh = unnorm_dim[su][1];
+                if (!rsx_should_scale_rt(sw, sh)) continue;
+                char fn_hdr[48];
+                snprintf(fn_hdr, sizeof(fn_hdr), "float4 _rsx_shadow%u(", su);
+                char* fpos = strstr(hlsl, fn_hdr);
+                if (!fpos) continue;
+                static const char old_uv[] = "float2 uv = coordinate.xy / size;";
+                char* uv_at = strstr(fpos, old_uv);
+                if (!uv_at) continue;
+                char* f_end = strstr(fpos, "\n}\n");
+                if (f_end && uv_at > f_end) continue;
+                char new_uv[96];
+                snprintf(new_uv, sizeof(new_uv), "float2 uv = coordinate.xy / float2(%u.0, %u.0);", sw, sh);
+                size_t old_len = sizeof(old_uv) - 1;
+                size_t new_len = strlen(new_uv);
+                size_t tail = strlen(uv_at + old_len) + 1;
+                if ((size_t)(uv_at - hlsl) + new_len + tail <= sizeof(hlsl)) {
+                    memmove(uv_at + new_len, uv_at + old_len, tail);
+                    memcpy(uv_at, new_uv, new_len);
+                }
+            }
+        }
     }
     if (srgb_out) {
         rsx_fp_apply_srgb_output(hlsl, sizeof(hlsl));
@@ -4600,7 +4700,15 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
         const u32 win = st->shader_window;
         alpha_f[1] = ((win >> 12) & 0xFu) ? (float)(win & 0xFFFu) : 0.0f;
         alpha_f[2] = ((win >> 16) & 0xFu) ? -0.5f : 0.0f;
-        alpha_f[3] = 0.0f;
+        if (dr && (dr->rt_off || dr->no_color)) {
+            u32 gw = dr->rt_w ? dr->rt_w : s_d3d.guest_width;
+            u32 gh = dr->rt_h ? dr->rt_h : s_d3d.guest_height;
+            u32 rw = gw, rh = gh;
+            rsx_scale_dims(gw, gh, &rw, &rh);
+            alpha_f[3] = (rw > 0u) ? ((float)gw / (float)rw) : 1.0f;
+        } else {
+            alpha_f[3] = (s_d3d.width > 0u) ? ((float)s_d3d.guest_width / (float)s_d3d.width) : 1.0f;
+        }
         memcpy(&fpc_tmp[nconsts * 4], alpha_f, 16u);
         const u32 bytes = (nconsts + 1u) * 16u;
         if (dr && s_fpcb_prev_valid && s_fpcb_prev_nc == nconsts &&
@@ -4916,7 +5024,7 @@ static u32 current_rt_off(u32* out_w, u32* out_h, u32 out_mrt[3])
      * only the clear, which looks exactly like "nothing rasterizes". */
     { static int _bs = -1; if (_bs < 0) _bs = getenv("RT_DISPLAY_BY_SIZE") ? 1 : 0;
       if (_bs && st->color_target < 0x13 &&
-          st->surface_clip_w == s_d3d.width && st->surface_clip_h == s_d3d.height)
+          st->surface_clip_w == s_d3d.guest_width && st->surface_clip_h == s_d3d.guest_height)
           return 0; }
     return raw;
 }
@@ -5132,8 +5240,10 @@ static void off_surfaces_invalidate_overlap(u8 loc, u32 off, u32 size, int keep_
 static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u8 loc, int is_ds_copy)
 {
     if (!off || !s_d3d.rt_rtv_heap || !s_d3d.srv_heap) return -1;
-    if (!w) w = s_d3d.width;
-    if (!h) h = s_d3d.height;
+    if (!w) w = s_d3d.guest_width;
+    if (!h) h = s_d3d.guest_height;
+    u32 host_w = w, host_h = h;
+    rsx_scale_dims(w, h, &host_w, &host_h);
     DXGI_FORMAT want_fmt = rsx_surface_dxgi(rsx_fmt);
     /* RT_FORCE_RGBA8=1: allocate every offscreen target as R8G8B8A8 rather than
      * its native format. A title whose final composite reads a half-float
@@ -5152,7 +5262,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u8 loc, int is_ds_copy
     int slot = off_rt_find_loc(off, loc);
     if (slot >= 0) {
         OffRT* r = &s_d3d.off_rt[slot];
-        if (r->w == w && r->h == h && r->dxgi == (u32)want_fmt) {
+        if (r->w == w && r->h == h && r->rw == host_w && r->rh == host_h && r->dxgi == (u32)want_fmt) {
             r->used = 1;
             r->last_used_frame = s_d3d.frame_count;
             if (!is_ds_copy) {
@@ -5208,7 +5318,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u8 loc, int is_ds_copy
     D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC td = {0};
     td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    td.Width = w; td.Height = h; td.DepthOrArraySize = 1; td.MipLevels = 1;
+    td.Width = host_w; td.Height = host_h; td.DepthOrArraySize = 1; td.MipLevels = 1;
     td.Format = want_fmt; td.SampleDesc.Count = 1;
     td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -5221,7 +5331,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u8 loc, int is_ds_copy
         if (evicted) off_rt_bloom_rebuild();
         return -1;
     }
-    r->off = off; r->w = w; r->h = h; r->dxgi = (u32)want_fmt;
+    r->off = off; r->w = w; r->h = h; r->rw = host_w; r->rh = host_h; r->dxgi = (u32)want_fmt;
     r->st = D3D12_RESOURCE_STATE_COPY_DEST;
     r->write_gen = off_rt_next_gen();
     r->used = 1;
@@ -5362,8 +5472,8 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt, u8 loc, int is_ds_copy
 
     static int _log = 0;
     if (PS3_LOG_FIRST(_log, 8))
-        printf("[D3D12] offscreen RT %d: off=0x%X %ux%u (render-to-texture)\n",
-               slot, off, w, h);
+        printf("[D3D12] offscreen RT %d: off=0x%X %ux%u (host %ux%u, render-to-texture)\n",
+               slot, off, w, h, host_w, host_h);
     return slot;
 }
 
@@ -5528,13 +5638,17 @@ static u32 off_mip_find_chain(u32 base_off, u32 w, u32 h, u32 dxgi, u32 max_mips
     out_rts[0] = rt0;
     u32 lvls = 1;
     u32 off = base_off, mw = w, mh = h;
-    while (lvls < lim && (mw > 1 || mh > 1)) {
+    u32 rmw = s_d3d.off_rt[rt0].rw, rmh = s_d3d.off_rt[rt0].rh;
+    while (lvls < lim && (mw > 1 || mh > 1) && (rmw > 1 || rmh > 1)) {
         off += mw * mh * bpp;
         mw = (mw > 1) ? (mw >> 1) : 1u;
         mh = (mh > 1) ? (mh >> 1) : 1u;
+        rmw = (rmw > 1) ? (rmw >> 1) : 1u;
+        rmh = (rmh > 1) ? (rmh >> 1) : 1u;
         int mrt = off_rt_find_loc(off, loc);
         if (mrt < 0 || s_d3d.off_rt[mrt].is_ds_copy) break;
         if (s_d3d.off_rt[mrt].w != mw || s_d3d.off_rt[mrt].h != mh ||
+            s_d3d.off_rt[mrt].rw != rmw || s_d3d.off_rt[mrt].rh != rmh ||
             s_d3d.off_rt[mrt].dxgi != dxgi)
             break;
         out_rts[lvls++] = mrt;
@@ -5542,7 +5656,7 @@ static u32 off_mip_find_chain(u32 base_off, u32 w, u32 h, u32 dxgi, u32 max_mips
     return lvls;
 }
 
-static int off_mip_get(u32 off, u8 loc, u32 w, u32 h, DXGI_FORMAT fmt, u32 levels)
+static int off_mip_get(u32 off, u8 loc, u32 gw, u32 gh, u32 w, u32 h, DXGI_FORMAT fmt, u32 levels)
 {
     if (!off || !w || !h || levels < 2 || levels > OFF_MIP_LEVELS || !s_d3d.device) return -1;
     int slot = -1;
@@ -5554,7 +5668,8 @@ static int off_mip_get(u32 off, u8 loc, u32 w, u32 h, DXGI_FORMAT fmt, u32 level
     }
     if (slot >= 0) {
         OffMip* m = &s_d3d.off_mip[slot];
-        if (m->w == w && m->h == h && m->dxgi == (u32)fmt && m->levels == levels) {
+        if (m->w == w && m->h == h && m->gw == gw && m->gh == gh &&
+            m->dxgi == (u32)fmt && m->levels == levels) {
             m->used = 1;
             m->last_used_frame = s_d3d.frame_count;
             return slot;
@@ -5590,7 +5705,7 @@ static int off_mip_get(u32 off, u8 loc, u32 w, u32 h, DXGI_FORMAT fmt, u32 level
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL,
             &IID_ID3D12Resource, (void**)&m->res)))
         return -1;
-    m->off = off; m->w = w; m->h = h; m->dxgi = (u32)fmt; m->levels = levels; m->loc = loc;
+    m->off = off; m->w = w; m->h = h; m->gw = gw; m->gh = gh; m->dxgi = (u32)fmt; m->levels = levels; m->loc = loc;
     m->st = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     for (u32 l = 0; l < OFF_MIP_LEVELS; l++) m->mip_gen[l] = 0xFFFFFFFFu;
     m->used = 1;
@@ -5767,10 +5882,12 @@ static int off_ds_get(u32 off, u32 w, u32 h, u8 loc)
             return -1;
         }
     }
+    u32 host_w = w, host_h = h;
+    rsx_scale_dims(w, h, &host_w, &host_h);
     D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC td = {0};
     td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    td.Width = w; td.Height = h; td.DepthOrArraySize = 1; td.MipLevels = 1;
+    td.Width = host_w; td.Height = host_h; td.DepthOrArraySize = 1; td.MipLevels = 1;
     td.Format = DXGI_FORMAT_R24G8_TYPELESS; td.SampleDesc.Count = 1;
     td.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     D3D12_CLEAR_VALUE cv = {0};
@@ -5783,7 +5900,7 @@ static int off_ds_get(u32 off, u32 w, u32 h, u8 loc)
         if (evicted) off_ds_bloom_rebuild();
         return -1;
     }
-    z->off = off; z->w = w; z->h = h; z->loc = loc;
+    z->off = off; z->w = w; z->h = h; z->rw = host_w; z->rh = host_h; z->loc = loc;
     if (evicted) {
         off_ds_bloom_rebuild();
     } else {
@@ -5943,8 +6060,8 @@ static void ds_convert(int i, int rt)
     off_rt_transition(rt, D3D12_RESOURCE_STATE_RENDER_TARGET);
     D3D12_CPU_DESCRIPTOR_HANDLE rh = off_rt_rtv(rt);
     cl->lpVtbl->OMSetRenderTargets(cl, 1, &rh, FALSE, NULL);
-    D3D12_VIEWPORT vp = {0, 0, (float)r->w, (float)r->h, 0.0f, 1.0f};
-    D3D12_RECT sc = {0, 0, (LONG)r->w, (LONG)r->h};
+    D3D12_VIEWPORT vp = {0, 0, (float)r->rw, (float)r->rh, 0.0f, 1.0f};
+    D3D12_RECT sc = {0, 0, (LONG)r->rw, (LONG)r->rh};
     cl->lpVtbl->RSSetViewports(cl, 1, &vp);
     cl->lpVtbl->RSSetScissorRects(cl, 1, &sc);
     cl->lpVtbl->SetGraphicsRootSignature(cl, s_d3d.dsconv_rs);
@@ -6117,8 +6234,8 @@ static void composite_present(u32 fi)
                     want, r->dxgi, 10);
         return;
     }
-    u32 cw = r->w < s_d3d.width  ? r->w : s_d3d.width;
-    u32 ch = r->h < s_d3d.height ? r->h : s_d3d.height;
+    u32 cw = r->rw < s_d3d.width  ? r->rw : s_d3d.width;
+    u32 ch = r->rh < s_d3d.height ? r->rh : s_d3d.height;
     if (!cw || !ch) return;
     { static int n = 0;
       if (PS3_LOG_FIRST(n, 3)) fprintf(stderr, "[COMPOSITE] RT 0x%08X %ux%u -> backbuffer%c",
@@ -6822,8 +6939,8 @@ static void render_frame(void)
         { static int sd = -1;
           if (sd < 0) { const char* e = getenv("SCREENTEX"); sd = e ? atoi(e) : 0; }
           if (sd) for (int _u = 0; _u < 16; _u++)
-              if (dr->tex[_u].set && dr->tex[_u].w == s_d3d.width &&
-                  dr->tex[_u].h == s_d3d.height) {
+              if (dr->tex[_u].set && dr->tex[_u].w == s_d3d.guest_width &&
+                  dr->tex[_u].h == s_d3d.guest_height) {
                   static u32 seen[16]; static int ns = 0; int known = 0;
                   for (int k = 0; k < ns; k++) if (seen[k] == dr->fp_addr) known = 1;
                   if (!known && ns < 16) { seen[ns++] = dr->fp_addr;
@@ -6987,23 +7104,25 @@ static void render_frame(void)
                     s_d3d.off_rt[rt].used = 1;
                     s_d3d.off_rt[rt].last_used_frame = s_d3d.frame_count;
                     if (_want_cube) {
-                        u32 cw = dr->tex[_u].w ? dr->tex[_u].w : s_d3d.off_rt[rt].w;
-                        u32 ch = dr->tex[_u].h ? dr->tex[_u].h : s_d3d.off_rt[rt].h;
+                        u32 gw = dr->tex[_u].w ? dr->tex[_u].w : s_d3d.off_rt[rt].w;
+                        u32 gh = dr->tex[_u].h ? dr->tex[_u].h : s_d3d.off_rt[rt].h;
+                        u32 cw = s_d3d.off_rt[rt].rw;
+                        u32 ch = s_d3d.off_rt[rt].rh;
                         DXGI_FORMAT cf = (DXGI_FORMAT)s_d3d.off_rt[rt].dxgi;
                         int ci = off_cube_get(dr->tex[_u].raw, dr->tex[_u].loc, cw, ch, cf);
                         if (ci >= 0) {
                             u32 bpp = (cf == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 8u :
                                       (cf == DXGI_FORMAT_R32G32B32A32_FLOAT) ? 16u : 4u;
-                            u32 aligned_stride = ((cw * bpp + 63u) & ~63u) * ch;
-                            u32 fstride = dr->tex[_u].pitch ? (dr->tex[_u].pitch * ch) : aligned_stride;
+                            u32 aligned_stride = ((gw * bpp + 63u) & ~63u) * gh;
+                            u32 fstride = dr->tex[_u].pitch ? (dr->tex[_u].pitch * gh) : aligned_stride;
                             if (off_rt_find_loc(dr->tex[_u].raw + fstride, dr->tex[_u].loc) < 0) {
                                 u32 mip_stride = (dr->tex[_u].mips > 1)
-                                    ? rsx_texture_cube_face_stride(dr->tex[_u].fmt, cw, ch,
+                                    ? rsx_texture_cube_face_stride(dr->tex[_u].fmt, gw, gh,
                                                                    dr->tex[_u].mips, dr->tex[_u].pitch)
                                     : 0u;
                                 if (mip_stride && off_rt_find_loc(dr->tex[_u].raw + mip_stride, dr->tex[_u].loc) >= 0) fstride = mip_stride;
                                 else if (off_rt_find_loc(dr->tex[_u].raw + aligned_stride, dr->tex[_u].loc) >= 0) fstride = aligned_stride;
-                                else if (off_rt_find_loc(dr->tex[_u].raw + cw * ch * bpp, dr->tex[_u].loc) >= 0) fstride = cw * ch * bpp;
+                                else if (off_rt_find_loc(dr->tex[_u].raw + gw * gh * bpp, dr->tex[_u].loc) >= 0) fstride = gw * gh * bpp;
                             }
                             for (int _f = 1; _f < 6; _f++) {
                                 int frt = off_rt_find_loc(dr->tex[_u].raw + (u32)_f * fstride, dr->tex[_u].loc);
@@ -7029,6 +7148,7 @@ static void render_frame(void)
                     u32 _minf = (dr->tex[_u].filter >> 16) & 7u;
                     if (_minf >= 3u) {
                         u32 mw = s_d3d.off_rt[rt].w, mh = s_d3d.off_rt[rt].h;
+                        u32 rmw = s_d3d.off_rt[rt].rw, rmh = s_d3d.off_rt[rt].rh;
                         u32 mfmt = s_d3d.off_rt[rt].dxgi;
                         int mchain[OFF_MIP_LEVELS];
                         u32 mlvls = off_mip_find_chain(dr->tex[_u].raw, mw, mh, mfmt,
@@ -7043,7 +7163,7 @@ static void render_frame(void)
                                 }
                             }
                             if (!self_target) {
-                                int mi = off_mip_get(dr->tex[_u].raw, dr->tex[_u].loc, mw, mh, (DXGI_FORMAT)mfmt, mlvls);
+                                int mi = off_mip_get(dr->tex[_u].raw, dr->tex[_u].loc, mw, mh, rmw, rmh, (DXGI_FORMAT)mfmt, mlvls);
                                 if (mi >= 0) {
                                     for (u32 _l = 0; _l < mlvls; _l++) {
                                         s_d3d.off_rt[mchain[_l]].used = 1;
@@ -7070,7 +7190,7 @@ static void render_frame(void)
             /* Display-sized sampler source -> the rendered frame (fallback only
              * when the offset does not match a tracked offscreen RT). */
             if (dr->tex[_u].set && s_screen_copy &&
-                dr->tex[_u].w == s_d3d.width && dr->tex[_u].h == s_d3d.height &&
+                dr->tex[_u].w == s_d3d.guest_width && dr->tex[_u].h == s_d3d.guest_height &&
                 (dr->tex[_u].fmt & 0x9Fu) == 0x85u) {
                 extern int cellGcmOffsetIsDisplay(u32 offset);
                 extern uint8_t* vm_base;
@@ -7622,12 +7742,12 @@ static void render_frame(void)
                  * into a region of the same target) finish here -- snapshot
                  * before the full-screen scene overwrites them. */
                 if (!dr->is_clear) {
-                    if (dr->vp_w && dr->vp_w < s_d3d.width) {
+                    if (dr->vp_w && dr->vp_w < s_d3d.guest_width) {
                         seen_small_vp = 1;
                         subvp_note(dr->vp_x, dr->vp_y, dr->vp_w, dr->vp_h);
                     }
                     else if (seen_small_vp && !captured &&
-                             dr->vp_w == s_d3d.width && dr->rt_off == 0) {
+                             dr->vp_w == s_d3d.guest_width && dr->rt_off == 0) {
                         captured = 1;
                         screen_copy_capture(fi);
                         subvp_capture(fi);
@@ -7667,8 +7787,8 @@ static void render_frame(void)
                     if (want >= 0) {
                         off_rt_transition(want, D3D12_RESOURCE_STATE_RENDER_TARGET);
                         rh[0] = off_rt_rtv(want);
-                        vp.Width  = (float)s_d3d.off_rt[want].w;
-                        vp.Height = (float)s_d3d.off_rt[want].h;
+                        vp.Width  = (float)s_d3d.off_rt[want].rw;
+                        vp.Height = (float)s_d3d.off_rt[want].rh;
                     }
                     for (int _m = 0; _m < 3 && wantm[_m] >= 0; _m++) {
                         off_rt_transition(wantm[_m], D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -7679,8 +7799,8 @@ static void render_frame(void)
                         off_ds_transition(wantz, D3D12_RESOURCE_STATE_DEPTH_WRITE);
                         cur_dsv = off_ds_dsv(wantz);
                         if (dr->no_color) {
-                            vp.Width  = (float)s_d3d.off_ds[wantz].w;
-                            vp.Height = (float)s_d3d.off_ds[wantz].h;
+                            vp.Width  = (float)s_d3d.off_ds[wantz].rw;
+                            vp.Height = (float)s_d3d.off_ds[wantz].rh;
                         }
                     }
                     D3D12_RECT sc = {0, 0, (LONG)vp.Width, (LONG)vp.Height};
@@ -7817,20 +7937,26 @@ static void render_frame(void)
                  * when sane else the full target; scissor intersects that rect
                  * with NV4097_SET_SCISSOR_HORIZONTAL/VERTICAL. */
                 {
-                    float tw = (cur_rt >= 0) ? (float)s_d3d.off_rt[cur_rt].w : (float)s_d3d.width;
-                    float th = (cur_rt >= 0) ? (float)s_d3d.off_rt[cur_rt].h : (float)s_d3d.height;
+                    float tw = (cur_rt >= 0) ? (float)s_d3d.off_rt[cur_rt].rw : (float)s_d3d.width;
+                    float th = (cur_rt >= 0) ? (float)s_d3d.off_rt[cur_rt].rh : (float)s_d3d.height;
+                    float gw = (cur_rt >= 0) ? (float)s_d3d.off_rt[cur_rt].w  : (float)s_d3d.guest_width;
+                    float gh = (cur_rt >= 0) ? (float)s_d3d.off_rt[cur_rt].h  : (float)s_d3d.guest_height;
                     if (cur_nc && cur_z >= 0) {
-                        tw = (float)s_d3d.off_ds[cur_z].w;
-                        th = (float)s_d3d.off_ds[cur_z].h;
+                        tw = (float)s_d3d.off_ds[cur_z].rw;
+                        th = (float)s_d3d.off_ds[cur_z].rh;
+                        gw = (float)s_d3d.off_ds[cur_z].w;
+                        gh = (float)s_d3d.off_ds[cur_z].h;
                     }
+                    float sx = (gw > 0.0f) ? (tw / gw) : 1.0f;
+                    float sy = (gh > 0.0f) ? (th / gh) : 1.0f;
                     D3D12_VIEWPORT dvp = {0, 0, tw, th, 0.0f, 1.0f};
                     if (dr->vp_w >= 1 && dr->vp_h >= 1 &&
-                        (float)dr->vp_x < tw && (float)dr->vp_y < th &&
+                        (float)dr->vp_x < gw && (float)dr->vp_y < gh &&
                         dr->vp_w <= 4096 && dr->vp_h <= 4096) {
-                        dvp.TopLeftX = (float)dr->vp_x;
-                        dvp.TopLeftY = (float)dr->vp_y;
-                        dvp.Width    = (float)dr->vp_w;
-                        dvp.Height   = (float)dr->vp_h;
+                        dvp.TopLeftX = (float)dr->vp_x * sx;
+                        dvp.TopLeftY = (float)dr->vp_y * sy;
+                        dvp.Width    = (float)dr->vp_w * sx;
+                        dvp.Height   = (float)dr->vp_h * sy;
                     }
                     if (!cur_vp_valid || dvp.TopLeftX != dvp_x || dvp.TopLeftY != dvp_y ||
                         dvp.Width != dvp_w || dvp.Height != dvp_h) {
@@ -7849,13 +7975,15 @@ static void render_frame(void)
                     if (sb < 0) sb = 0;
                     if (sr > (LONG)tw) sr = (LONG)tw;
                     if (sb > (LONG)th) sb = (LONG)th;
-                    if ((u64)dr->sc_x > (u64)sl) sl = (dr->sc_x > (u32)sr) ? sr : (LONG)dr->sc_x;
-                    if ((u64)dr->sc_y > (u64)st) st = (dr->sc_y > (u32)sb) ? sb : (LONG)dr->sc_y;
                     {
-                        u64 sc_r = (u64)dr->sc_x + (u64)dr->sc_w;
-                        u64 sc_b = (u64)dr->sc_y + (u64)dr->sc_h;
-                        if (sc_r < (u64)sr) sr = (LONG)sc_r;
-                        if (sc_b < (u64)sb) sb = (LONG)sc_b;
+                        LONG gsx = (LONG)floorf((float)dr->sc_x * sx);
+                        LONG gsy = (LONG)floorf((float)dr->sc_y * sy);
+                        LONG gsr = (LONG)ceilf((float)((u64)dr->sc_x + (u64)dr->sc_w) * sx);
+                        LONG gsb = (LONG)ceilf((float)((u64)dr->sc_y + (u64)dr->sc_h) * sy);
+                        if (gsx > sl) sl = (gsx > sr) ? sr : gsx;
+                        if (gsy > st) st = (gsy > sb) ? sb : gsy;
+                        if (gsr < sr) sr = gsr;
+                        if (gsb < sb) sb = gsb;
                     }
                     if (sl >= sr || st >= sb) sl = st = sr = sb = 0;
                     if (!cur_sc_valid || sl != dsc_l || st != dsc_t || sr != dsc_r || sb != dsc_b) {
@@ -7910,8 +8038,8 @@ static void render_frame(void)
                                 src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                                 src.SubresourceIndex = 0;
                                 D3D12_BOX box = {0, 0, 0,
-                                    (srt->w < oc->w) ? srt->w : oc->w,
-                                    (srt->h < oc->h) ? srt->h : oc->h, 1};
+                                    (srt->rw < oc->w) ? srt->rw : oc->w,
+                                    (srt->rh < oc->h) ? srt->rh : oc->h, 1};
                                 s_d3d.cmd_list->lpVtbl->CopyTextureRegion(
                                     s_d3d.cmd_list, &dst, 0, 0, 0, &src, &box);
                                 off_rt_transition(frt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -7924,7 +8052,7 @@ static void render_frame(void)
                     if (mi >= 0) {
                         OffMip* om = &s_d3d.off_mip[mi];
                         int mchain[OFF_MIP_LEVELS];
-                        u32 mlvls = off_mip_find_chain(om->off, om->w, om->h, om->dxgi, om->levels,
+                        u32 mlvls = off_mip_find_chain(om->off, om->gw, om->gh, om->dxgi, om->levels,
                                                        dr->tex[_u].loc, mchain);
                         int dirty = 0;
                         for (u32 _l = 0; _l < mlvls && _l < om->levels; _l++) {
@@ -7950,8 +8078,8 @@ static void render_frame(void)
                                         src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                                         src.SubresourceIndex = 0;
                                         D3D12_BOX box = {0, 0, 0,
-                                            (srt->w < lw) ? srt->w : lw,
-                                            (srt->h < lh) ? srt->h : lh, 1};
+                                            (srt->rw < lw) ? srt->rw : lw,
+                                            (srt->rh < lh) ? srt->rh : lh, 1};
                                         s_d3d.cmd_list->lpVtbl->CopyTextureRegion(
                                             s_d3d.cmd_list, &dst, 0, 0, 0, &src, &box);
                                         off_rt_transition(mrt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -8357,15 +8485,15 @@ static void render_frame(void)
             OffRT* r = &s_d3d.off_rt[rt];
             u32 bpp = (r->dxgi == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 8 :
                       (r->dxgi == DXGI_FORMAT_R32G32B32A32_FLOAT) ? 16 : 4;
-            u32 pitch = (r->w * bpp + 255) & ~255u;
+            u32 pitch = (r->rw * bpp + 255) & ~255u;
             fprintf(stderr, "[RTT_SAVERT] rt=%d w=%u h=%u bpp=%u pitch=%u dxgi=%d bytes=%llu\n",
-                    rt, r->w, r->h, bpp, pitch, (int)r->dxgi,
-                    (unsigned long long)((u64)pitch * r->h));
+                    rt, r->rw, r->rh, bpp, pitch, (int)r->dxgi,
+                    (unsigned long long)((u64)pitch * r->rh));
             if (!s_rtsave_buf) {
                 D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_READBACK;
                 D3D12_RESOURCE_DESC rd = {0};
                 rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                rd.Width = (u64)pitch * r->h; rd.Height = 1; rd.DepthOrArraySize = 1;
+                rd.Width = (u64)pitch * r->rh; rd.Height = 1; rd.DepthOrArraySize = 1;
                 rd.MipLevels = 1; rd.SampleDesc.Count = 1;
                 rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
                 s_d3d.device->lpVtbl->CreateCommittedResource(
@@ -8380,8 +8508,8 @@ static void render_frame(void)
                 cdst.pResource = s_rtsave_buf;
                 cdst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
                 cdst.PlacedFootprint.Footprint.Format   = (DXGI_FORMAT)r->dxgi;
-                cdst.PlacedFootprint.Footprint.Width    = r->w;
-                cdst.PlacedFootprint.Footprint.Height   = r->h;
+                cdst.PlacedFootprint.Footprint.Width    = r->rw;
+                cdst.PlacedFootprint.Footprint.Height   = r->rh;
                 cdst.PlacedFootprint.Footprint.Depth    = 1;
                 cdst.PlacedFootprint.Footprint.RowPitch = pitch;
                 csrc.pResource = r->res;
@@ -8389,10 +8517,10 @@ static void render_frame(void)
                 s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &cdst, 0, 0, 0, &csrc, NULL);
                 off_rt_transition(rt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 s_rtsave_state = 1;
-                s_rtsave_w = r->w; s_rtsave_h = r->h;
+                s_rtsave_w = r->rw; s_rtsave_h = r->rh;
                 s_rtsave_pitch = pitch; s_rtsave_dxgi = r->dxgi;
                 fprintf(stderr, "[RTT_SAVERT] copy queued: rt=%d %ux%u pitch=%u\n",
-                        rt, r->w, r->h, pitch);
+                        rt, r->rw, r->rh, pitch);
                 _done = 1;
             }
         }
@@ -12170,8 +12298,33 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
      * as always. */
     if (rsx_present_thread_requested()) rsx_present_thread_unsupported("d3d12", NULL);
     memset(&s_d3d, 0, sizeof(s_d3d));
-    s_d3d.width = width;
-    s_d3d.height = height;
+    s_d3d.guest_width  = width  ? width  : 1280u;
+    s_d3d.guest_height = height ? height : 720u;
+    s_d3d.res_num = 1u;
+    s_d3d.res_den = 1u;
+    {
+        const char* sc_e = getenv("PS3RECOMP_RES_SCALE");
+        const char* rw_e = getenv("PS3RECOMP_RENDER_WIDTH");
+        if (sc_e && *sc_e) {
+            double sc = atof(sc_e);
+            if (sc >= 0.5 && sc <= 4.0) {
+                u32 num = (u32)llround(sc * 100.0);
+                u32 den = 100u;
+                u32 g = gcd_u32(num, den);
+                s_d3d.res_num = num / g;
+                s_d3d.res_den = den / g;
+            }
+        } else if (rw_e && *rw_e) {
+            u32 rw = (u32)atoi(rw_e);
+            if (rw >= 320u && rw <= 7680u) {
+                u32 g = gcd_u32(rw, s_d3d.guest_width);
+                s_d3d.res_num = rw / g;
+                s_d3d.res_den = s_d3d.guest_width / g;
+            }
+        }
+    }
+    s_d3d.width  = rsx_scale_axis(s_d3d.guest_width);
+    s_d3d.height = rsx_scale_axis(s_d3d.guest_height);
     s_d3d.clear_color[0] = 0.0f;
     s_d3d.clear_color[1] = 0.0f;
     s_d3d.clear_color[2] = 0.1f;
@@ -12196,14 +12349,14 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
         snprintf(g_rsx_title_base, sizeof(g_rsx_title_base), "%s",
                  title ? title : "ps3recomp");
     }
-    s_d3d.hwnd = create_window(width, height, title);
+    s_d3d.hwnd = create_window(s_d3d.width, s_d3d.height, title);
     if (!s_d3d.hwnd) {
         printf("[D3D12] ERROR: Window creation failed\n");
         return -1;
     }
 
     /* Initialize D3D12 */
-    if (init_d3d12(width, height) != 0) {
+    if (init_d3d12(s_d3d.width, s_d3d.height) != 0) {
         printf("[D3D12] ERROR: D3D12 initialization failed\n");
         return -1;
     }
@@ -12232,7 +12385,9 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     s_d3d.initialized = 1;
     s_d3d.last_fps_time = GetTickCount64();
 
-    printf("[D3D12] Backend ready: %ux%u\n", width, height);
+    printf("[D3D12] Backend ready: %ux%u (guest %ux%u, scale %u/%u)\n",
+           s_d3d.width, s_d3d.height, s_d3d.guest_width, s_d3d.guest_height,
+           s_d3d.res_num, s_d3d.res_den);
     return 0;
 }
 
