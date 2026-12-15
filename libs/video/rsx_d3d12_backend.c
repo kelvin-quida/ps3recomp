@@ -48,6 +48,7 @@
 #include <dxgi1_4.h>
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
+#include "rsx_d3d12_shader_cache.h"
 #if defined(__AVX2__) || defined(__SSE4_1__) || defined(__F16C__)
 #include <immintrin.h>
 #endif
@@ -2586,8 +2587,7 @@ static int vp_get_vs(const rsx_state* st)
         }
     }
     ID3DBlob* vb = NULL; ID3DBlob* e = NULL;
-    HRESULT hr = D3DCompile(hlsl, strlen(hlsl), "guest_vp2", NULL, NULL,
-                            "main", "vs_5_0", 0, 0, &vb, &e);
+    HRESULT hr = rsx_compile_guest_shader(hlsl, "guest_vp2", "vs_5_0", &vb, &e);
     if (e) e->lpVtbl->Release(e);
     if (FAILED(hr) || !vb) {
         static int _e=0; if (PS3_LOG_FIRST(_e, 4)) printf("[VP] per-draw VS compile FAIL (hash=0x%08X)\n", hash);
@@ -2654,8 +2654,7 @@ static int vp_get_vs(const rsx_state* st)
                 }
             }
             ID3DBlob* vb_gf = NULL; ID3DBlob* e_gf = NULL;
-            HRESULT hrgf = D3DCompile(hlsl_gf, strlen(hlsl_gf), "guest_vp_gf", NULL, NULL,
-                                      "main", "vs_5_0", 0, 0, &vb_gf, &e_gf);
+            HRESULT hrgf = rsx_compile_guest_shader(hlsl_gf, "guest_vp_gf", "vs_5_0", &vb_gf, &e_gf);
             if (SUCCEEDED(hrgf) && vb_gf) {
                 s_d3d.vp_vs[slot].vs_gf = vb_gf;
             } else {
@@ -3516,8 +3515,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
         if (rp) memcpy(rp, "return float4(1,0,1,1)", 23);
     }
     ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
-    HRESULT hr = D3DCompile(hlsl, strlen(hlsl), "guest_fp", NULL, NULL,
-                            "main", "ps_5_0", 0, 0, &pb, &e);
+    HRESULT hr = rsx_compile_guest_shader(hlsl, "guest_fp", "ps_5_0", &pb, &e);
     if (FAILED(hr) || !pb) {
         static int _e2=0; if (PS3_LOG_FIRST(_e2, 16))
             printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr,
@@ -8325,6 +8323,7 @@ static void render_frame(void)
         if (s_t_prev > 0.0) s_perf_frame += now - s_t_prev;
         s_t_prev = now;
         if (++s_n % 20 == 0) {
+            rsx_dxbc_report();
             double fr = s_perf_frame > 0 ? s_perf_frame : 1;
             fprintf(stderr, "[PERF] %.2f fps | tex %.2fs (%.0f%%, %d calls) | vtx %.2fs"
                             " (%.0f%%, %.0fk verts) | sc hit=%u miss=%u prom=%u (vb=%.1fMB) | gf=%u (%.1fMB, fb=%u) | render_frame %.2fs (%.0f%%)"
