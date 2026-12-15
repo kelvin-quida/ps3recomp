@@ -2371,13 +2371,35 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
  * chunk), so resident_ovl is set at branch-in time by matching the buffer head. */
 int spu_overlay_match_sig(const uint8_t hdr[16])
 {
-    for (int i = 0; i < s_ovl_src_count; i++) {
+    const int count = __atomic_load_n(&s_ovl_src_count, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < count; i++) {
         const spu_ovl_src* o = &s_ovl_src[i];
         if (o->has_sig && memcmp(hdr, o->sig, 16) == 0)
             return o->image_id;
     }
     return 0;
 }
+
+#ifdef PS3RECOMP_WWS_FIXED_POLICY_IMAGE
+/* These policies stage job code at a fixed LS address, including jobs loaded
+ * in pieces by a DMA list. Refresh residency before resolving the job entry
+ * so a cached lift from the previous job cannot win at the same address. */
+static void spu_wws_refresh_residency(spu_context* ctx)
+{
+    if (!spu_wws_fixed_job_entry(ctx, ctx->pc) ||
+        !atomic_load_explicit(&s_ovl_has_sig, memory_order_acquire)) return;
+
+    const int image = spu_overlay_match_sig(ctx->ls + 0x4000);
+    if (ctx->resident_ovl != image) {
+        ctx->resident_ovl = image;
+        spu_dcache_residency_changed(ctx);
+        static int matches = 0;
+        if (image && PS3_LOG_FIRST(matches, 32))
+            fprintf(stderr, "[spu-ovl] WWS fixed job entry at LS 0x%05X -> overlay image %d\n",
+                    ctx->pc, image);
+    }
+}
+#endif
 
 /* HLE of the taskset Policy Module's task-syscall entry (LS 0xA70). A SPURS task
  * (e.g. the cri_mpv task, image 22) reads syscallAddr from its SpursTasksetContext
@@ -2963,6 +2985,9 @@ void spu_indirect_branch(spu_context* ctx)
         if (ti) ctx->resident_task = ti;
     }
     /* Use the same ownership order as the interpreter's rejoin probe. */
+#ifdef PS3RECOMP_WWS_FIXED_POLICY_IMAGE
+    spu_wws_refresh_residency(ctx);
+#endif
     spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
     /* The job returned through the link register we planted: it is finished.
      * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the

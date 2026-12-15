@@ -15,6 +15,7 @@
  */
 #include "spu_context.h"
 #include "spu_edge_probe.h"
+#include "spu_overlay_residency.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -55,6 +56,11 @@ void spu_indirect_branch_mt(spu_context* ctx)
                     pc == SPURS_PM_SELECT_WORKLOAD_LS))
                   || pc == SPURS_TASKSET_PM_SYSCALL_LS
                   || ctx->image_id == SPU_RESOLVER_ONLY_IMAGE_ID;
+#ifdef PS3RECOMP_WWS_FIXED_POLICY_IMAGE
+    /* A DMA list can place a new job at the same address as a lifted entry
+     * from the previous job. Let the full resolver verify its residency. */
+    special |= spu_wws_fixed_job_entry(ctx, pc);
+#endif
     if (!special) {
         /* Resident overlay first (mirrors the full resolver): streamed plugin
          * code owns its LS range; base-image entries at the same address are

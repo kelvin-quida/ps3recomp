@@ -3,6 +3,23 @@
 
 #include <stdint.h>
 
+#ifdef PS3RECOMP_WWS_FIXED_POLICY_IMAGE
+#include "spu_context.h"
+
+/* A fixed-buffer WWS job stores its entry as a big-endian offset at 0x10. */
+static inline int spu_wws_fixed_job_entry(const spu_context* ctx, uint32_t pc)
+{
+    const uint32_t job_base = 0x4000;
+    if (ctx->image_id != PS3RECOMP_WWS_FIXED_POLICY_IMAGE || !ctx->policy_mode ||
+        pc < job_base || pc >= 0x3E000) return 0;
+
+    const uint8_t* job = ctx->ls + job_base;
+    const uint32_t entry = ((uint32_t)job[0x10] << 24) | ((uint32_t)job[0x11] << 16) |
+                           ((uint32_t)job[0x12] << 8) | job[0x13];
+    return pc - job_base == entry;
+}
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
