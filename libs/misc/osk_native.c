@@ -17,9 +17,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 extern uint32_t ppu_vm_size;   /* zero denotes the whole 32-bit mapping */
 
@@ -57,6 +59,7 @@ static void unlock(void) { atomic_flag_clear_explicit(&s_lock, memory_order_rele
  * open generation, at most once. Commands present before the dialog opened are
  * discarded. Writers publish atomically (tools/native_osk_confirm.py).
  * -----------------------------------------------------------------------*/
+#ifndef _WIN32
 static int  s_control_initialized;
 static char s_control_path[4096];
 
@@ -107,6 +110,12 @@ static uint64_t control_poll(void)   /* caller holds the lock */
     }
     return 0;
 }
+
+#else
+/* The POSIX confirm mailbox is not available on Windows. */
+static const char s_control_path[] = "";
+static uint64_t control_poll(void) { return 0; }
+#endif
 
 /* ---------------------------------------------------------------------------
  * Guest input

@@ -258,7 +258,10 @@ endif()
 
 # Native on-screen keyboard hosts for cellOskDialog (libs/misc/osk_native.h).
 # All are off by default; without one the legacy cellOskDialog stub is used.
-if(NOT WIN32 AND NOT APPLE)
+if(WIN32)
+    target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_NATIVE_OSK_WIN32=1)
+    target_link_libraries(ps3recomp_runtime PRIVATE user32 gdi32)
+elseif(NOT APPLE)
     # No toolkit dialog: a dialog opens with its initial text and is confirmed
     # only through OSK_NATIVE_CONTROL_FILE (libs/misc/osk_headless.c).
     option(PS3RECOMP_NATIVE_OSK_HEADLESS "Build the headless native OSK host (mailbox-confirmed)" OFF)

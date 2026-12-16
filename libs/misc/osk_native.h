@@ -9,6 +9,7 @@
  * host-owned data. No guest address crosses into a host.
  *
  * Hosts are opt-in at build time:
+ *   PS3RECOMP_NATIVE_OSK_WIN32    Windows native text input dialog.
  *   PS3RECOMP_NATIVE_OSK_HEADLESS  POSIX without a toolkit dialog; a dialog is
  *                                  confirmed only through the control mailbox
  *                                  (osk_headless.c).
@@ -19,7 +20,9 @@
 #define PS3RECOMP_OSK_NATIVE_H
 #include <stdint.h>
 
-#if (!defined(_WIN32) && !defined(__APPLE__) && defined(PS3RECOMP_NATIVE_OSK_HEADLESS) && \
+#if (defined(_WIN32) && defined(PS3RECOMP_NATIVE_OSK_WIN32) && \
+     !defined(PS3RECOMP_DISABLE_NATIVE_OSK)) || \
+    (!defined(_WIN32) && !defined(__APPLE__) && defined(PS3RECOMP_NATIVE_OSK_HEADLESS) && \
      !defined(PS3RECOMP_DISABLE_NATIVE_OSK)) || defined(PS3RECOMP_TEST_NATIVE_OSK)
 #define PS3RECOMP_NATIVE_OSK 1
 #endif
