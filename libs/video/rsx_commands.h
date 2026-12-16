@@ -485,6 +485,11 @@ typedef struct rsx_backend {
 
     /* Texture */
     void (*bind_texture)(void* userdata, u32 unit, const rsx_texture_state* tex);
+
+    /* Sync: flush pending draws targeting CPU-readable MAIN-RAM offscreen
+     * render targets and read them back to guest memory before a fence/label
+     * release becomes visible to PPU/SPU. Optional (NULL for other backends). */
+    void (*sync_main_rts)(void* userdata);
 } rsx_backend;
 
 /* Register a backend. Call before any RSX processing. */

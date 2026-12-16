@@ -2624,12 +2624,20 @@ static int gcm_word_diag(void)
     return on;
 }
 
+static inline void gcm_sync_main_rts(void)
+{
+    rsx_backend* be = rsx_get_backend();
+    if (be && be->sync_main_rts) be->sync_main_rts(be->userdata);
+}
+
 /* One data word for the 3D engine (subchannel 0, or 1 unless GCM_SUBCH1_2D),
  * plus the methods whose answer the walker writes itself. `end_off`: the IO
  * offset just past the command the word belongs to. */
 static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u32 end_off)
 {
     extern u32 g_rsx_last_reference;
+    if (m == 0x50u || m == 0x1D70u || m == 0x1D74u)
+        gcm_sync_main_rts();
     /* NV4097 back-end write / texture-read semaphore release: the label lands
      * inside rsx_process_method, so publish `get` past the command first, as
      * for NV406E RELEASE. */
@@ -3138,6 +3146,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     }
                     if (m == 0x64u)      s_sema_offset = v;
                     else if (m == 0x6Cu) {
+                        gcm_sync_main_rts();
                         /* The RSX has fetched past a RELEASE before its
                          * semaphore write lands, so a guest that sees the
                          * label must also see `get` past the command. `get`
