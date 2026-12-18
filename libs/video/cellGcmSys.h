@@ -452,6 +452,13 @@ s32 cellGcmSetInvalidateTile(u8 index);
 /* Backend hooks (not guest APIs): surface invalidation queue for unmaps /
  * tile teardown and monotonic 2D-engine write counter for offscreen RTs. */
 int cellGcm_pop_surface_inval(u8* loc, u32* off, u32* size);
+
+/* Publish a readback row to a validated guest EA with SPU reservation bookkeeping. */
+void cellGcmWriteRenderTargetRow(u32 ea, const u8* row, u32 bytes);
+/* Changes when an SPU writes to any local-memory page covering the range. */
+u64 cellGcmLocalDmaStamp(u32 ea, u32 size);
+/* Opt into local-memory DMA tracking before starting guest or render threads. */
+void cellGcmEnableLocalDmaTracking(int enabled);
 u32 cellGcm_2d_write_gen(void);
 
 /* EA IO address remap (stub) */

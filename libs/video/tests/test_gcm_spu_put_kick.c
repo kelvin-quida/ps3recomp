@@ -97,6 +97,19 @@ static double idle_wait_ms(unsigned timeout) { return idle_wait_ms_with(timeout,
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
+    s_config.localAddress = 0xC0000000u;
+    s_config.localSize = 0x0F900000u;
+    const u32 texture = s_config.localAddress + 0x10000u;
+    gcm_note_spu_put(texture, 16u);
+    cellGcmEnableLocalDmaTracking(1);
+    const u64 stamp = cellGcmLocalDmaStamp(texture, 0x20000u);
+    check(stamp == 0, "local DMA tracking is opt-in");
+    gcm_note_spu_put(texture - 16u, 16u);
+    check(cellGcmLocalDmaStamp(texture, 0x20000u) == stamp, "adjacent DMA keeps the texture stamp");
+    gcm_note_spu_put(texture + 0xFFF0u, 32u);
+    check(cellGcmLocalDmaStamp(texture, 0x10000u) != stamp &&
+          cellGcmLocalDmaStamp(texture + 0x10000u, 0x10000u) != stamp,
+          "DMA invalidates texture stamps on both sides of a page boundary");
     const u32 put = GCM_CONTROL_GUEST_ADDR;   /* the control register's first word */
     for (int on = 0; on <= 1; on++) {
         s_spu_put_kick = -1;

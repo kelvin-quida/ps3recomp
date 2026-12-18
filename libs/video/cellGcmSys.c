@@ -1430,6 +1430,11 @@ static void gcm_row_copy(u32 d, u32 s, u32 n)
     gcm_store(d, vm_base + s, n);
 }
 
+void cellGcmWriteRenderTargetRow(u32 ea, const u8* row, u32 bytes)
+{
+    if (bytes) gcm_store(ea, row, bytes);
+}
+
 /* Guest memory as the 2D engines reach it, for the tiled range copies
  * (rsx_tiling.h): a write keeps gcm_store's reservation bookkeeping. */
 static u8* gcm_tiled_ptr(void* user, u32 location, u32 offset, u32 len)
@@ -1995,6 +2000,29 @@ void gcm_forget_spu_blocks(void)
  * after the transfer has landed, so the woken walker reads the new put. */
 static int s_spu_put_kick = -1;
 static _Atomic unsigned long long s_spu_put_kicks;
+/* Local-memory textures can be updated by SPU DMA without an RSX upload
+ * command. Track completed writes so a renderer can invalidate cached copies. */
+#define GCM_LOCAL_DMA_SHIFT 16u
+static _Atomic u64 s_local_dma_writes[0x10000000u >> GCM_LOCAL_DMA_SHIFT];
+static int s_local_dma_tracking;
+
+void cellGcmEnableLocalDmaTracking(int enabled)
+{
+    s_local_dma_tracking = enabled;
+}
+
+u64 cellGcmLocalDmaStamp(u32 ea, u32 size)
+{
+    const u32 first = ea - s_config.localAddress;
+    if (!s_local_dma_tracking || !size || first >= s_config.localSize || size > s_config.localSize - first)
+        return 0;
+    const u32 last_page = (first + size - 1u) >> GCM_LOCAL_DMA_SHIFT;
+    u64 stamp = 0;
+    for (u32 page = first >> GCM_LOCAL_DMA_SHIFT; page <= last_page; ++page)
+        stamp += atomic_load_explicit(&s_local_dma_writes[page], memory_order_acquire);
+    return stamp;
+}
+
 static void gcm_walker_wake(void);   /* signals the kick event, if any; below */
 static int gcm_spu_put_kick_on(void)
 {
@@ -2008,6 +2036,14 @@ static int gcm_spu_put_kick_on(void)
 
 void gcm_note_spu_put(u32 ea, u32 size)
 {
+    const u32 local_offset = ea - s_config.localAddress;
+    if (s_local_dma_tracking && size && local_offset < s_config.localSize) {
+        const u32 remaining = s_config.localSize - local_offset;
+        const u32 end = local_offset + (size < remaining ? size : remaining);
+        const u32 last_page = (end - 1u) >> GCM_LOCAL_DMA_SHIFT;
+        for (u32 page = local_offset >> GCM_LOCAL_DMA_SHIFT; page <= last_page; ++page)
+            atomic_fetch_add_explicit(&s_local_dma_writes[page], 1u, memory_order_release);
+    }
     /* [ea, ea + size) covers the put word (unsigned: a transfer below it wraps). */
     if (size && GCM_CONTROL_GUEST_ADDR - ea < size && gcm_spu_put_kick_on()) {
         atomic_fetch_add_explicit(&s_spu_put_kicks, 1ull, memory_order_relaxed);
@@ -2624,20 +2660,12 @@ static int gcm_word_diag(void)
     return on;
 }
 
-static inline void gcm_sync_main_rts(void)
-{
-    rsx_backend* be = rsx_get_backend();
-    if (be && be->sync_main_rts) be->sync_main_rts(be->userdata);
-}
-
 /* One data word for the 3D engine (subchannel 0, or 1 unless GCM_SUBCH1_2D),
  * plus the methods whose answer the walker writes itself. `end_off`: the IO
  * offset just past the command the word belongs to. */
 static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u32 end_off)
 {
     extern u32 g_rsx_last_reference;
-    if (m == 0x50u || m == 0x1D70u || m == 0x1D74u)
-        gcm_sync_main_rts();
     /* NV4097 back-end write / texture-read semaphore release: the label lands
      * inside rsx_process_method, so publish `get` past the command first, as
      * for NV406E RELEASE. */
@@ -3146,7 +3174,6 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     }
                     if (m == 0x64u)      s_sema_offset = v;
                     else if (m == 0x6Cu) {
-                        gcm_sync_main_rts();
                         /* The RSX has fetched past a RELEASE before its
                          * semaphore write lands, so a guest that sees the
                          * label must also see `get` past the command. `get`
