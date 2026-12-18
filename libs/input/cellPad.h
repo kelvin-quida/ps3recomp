@@ -2,7 +2,7 @@
  * ps3recomp - cellPad HLE
  *
  * Gamepad input: initialization, reading button/analog state.
- * Backend: XInput on Windows, SDL2 GameController elsewhere.
+ * Backend: SDL3 or XInput on Windows, SDL2 GameController elsewhere.
  */
 
 #ifndef PS3RECOMP_CELL_PAD_H
@@ -13,6 +13,11 @@
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#ifdef PS3RECOMP_PAD_USE_SDL3
+/* Call on the host main thread before running the guest. */
+void cellPadHostInit(void);
 #endif
 
 /* ---------------------------------------------------------------------------

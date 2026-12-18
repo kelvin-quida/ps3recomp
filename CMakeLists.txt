@@ -20,6 +20,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Options
 # ---------------------------------------------------------------------------
 option(PS3RECOMP_BUILD_TESTS "Build unit tests" OFF)
+option(PS3RECOMP_PAD_USE_SDL3 "Use SDL3 for Windows gamepads" OFF)
 
 # cellFiber switches host contexts with Windows fibers on Windows and the
 # ucontext routines everywhere else. Apple arm64 has a third, opt-in option: a
@@ -188,6 +189,26 @@ if(WIN32)
         ole32       # COM for WASAPI audio
         bcrypt      # BCryptGenRandom for SSL RNG
     )
+    if(PS3RECOMP_PAD_USE_SDL3)
+        if(NOT TARGET SDL3::SDL3-static)
+            include(FetchContent)
+            if(POLICY CMP0135)
+                cmake_policy(SET CMP0135 NEW)
+            endif()
+            set(SDL_SHARED OFF)
+            set(SDL_STATIC ON)
+            set(SDL_TEST_LIBRARY OFF)
+            set(SDL_TESTS OFF)
+            set(SDL_INSTALL OFF)
+            FetchContent_Declare(SDL3
+                URL https://libsdl.org/release/SDL3-3.4.22.tar.gz
+                URL_HASH SHA256=60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427
+            )
+            FetchContent_MakeAvailable(SDL3)
+        endif()
+        target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_PAD_USE_SDL3=1)
+        target_link_libraries(ps3recomp_runtime PRIVATE SDL3::SDL3-static)
+    endif()
 else()
     # cellPad and cellAudio select their SDL2 backends unconditionally off
     # Windows (see PAD_BACKEND_SDL2 / AUDIO_BACKEND_SDL2), so SDL2 is required

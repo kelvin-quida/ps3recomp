@@ -79,10 +79,10 @@ static void test_set_act_direct(void)
     assert(s_rumble[0].sent_ms != 0);
 
     /* The poll renews it once PAD_RUMBLE_RENEW_MS has passed, not before. */
-    pad_poll_sdl2();
+    pad_poll_sdl();
     assert(s_calls == 1);
     s_rumble[0].sent_ms -= PAD_RUMBLE_RENEW_MS;
-    pad_poll_sdl2();
+    pad_poll_sdl();
     assert(s_calls == 2 && s_lo == 0 && s_hi == 65535 && s_ms == PAD_RUMBLE_HOLD_MS);
     assert(pad_now_ms() - s_rumble[0].sent_ms < PAD_RUMBLE_RENEW_MS);
 
@@ -90,14 +90,14 @@ static void test_set_act_direct(void)
     set_act(0, 0, 0, CELL_OK);
     assert(s_calls == 3 && s_lo == 0 && s_hi == 0 && s_ms == 0);
     assert(s_rumble[0].sent_ms == 0);
-    pad_poll_sdl2();
+    pad_poll_sdl();
     assert(s_calls == 3);
 
     /* A controller that goes away drops its port's rumble. */
     set_act(0, 0, 255, CELL_OK);
     assert(s_calls == 4 && s_lo == 65535 && s_hi == 0);
     s_sdl_controllers[0] = (SDL_GameController*)&s_gone_gc;   /* GetAttached says no */
-    pad_poll_sdl2();
+    pad_poll_sdl();
     assert(s_sdl_controllers[0] == NULL && s_rumble[0].lo == 0 && s_rumble[0].sent_ms == 0);
 
     /* Ports past the host's, bad arguments, a closed library. */
