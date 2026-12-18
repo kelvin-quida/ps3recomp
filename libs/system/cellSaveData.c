@@ -37,6 +37,8 @@
 #  include <io.h>
 #  include <direct.h>
 #  define HOST_MKDIR(p) _mkdir(p)
+#  define HOST_RMDIR(p) _rmdir(p)
+#  define HOST_PID() GetCurrentProcessId()
 #  define HOST_STAT     _stat64
 #  define HOST_STAT_T   struct __stat64
 #else
@@ -44,6 +46,8 @@
 #  include <dirent.h>
 #  include <sys/types.h>
 #  define HOST_MKDIR(p) mkdir(p, 0755)
+#  define HOST_RMDIR(p) rmdir(p)
+#  define HOST_PID() getpid()
 #  define HOST_STAT     stat
 #  define HOST_STAT_T   struct stat
 #endif
@@ -539,7 +543,6 @@ static u32 savedata_content_type(const char* name)
     if (!strcmp(name, "ICON1.PAM")) return CELL_SAVEDATA_FILETYPE_CONTENT_ICON1;
     if (!strcmp(name, "PIC1.PNG")) return CELL_SAVEDATA_FILETYPE_CONTENT_PIC1;
     if (!strcmp(name, "SND0.AT3")) return CELL_SAVEDATA_FILETYPE_CONTENT_SND0;
-    /* Secure-file metadata is not persisted by this simplified backend yet. */
     return CELL_SAVEDATA_FILETYPE_NORMALFILE;
 }
 
@@ -571,13 +574,15 @@ static int pfd_has(const char* save_path, const char* name)
     return found;
 }
 
-static void pfd_add(const char* save_path, const char* name)
+static int pfd_add(const char* save_path, const char* name)
 {
-    if (pfd_has(save_path, name)) return;
+    if (pfd_has(save_path, name)) return 1;
     char path[1024];
     pfd_path(save_path, path, sizeof(path));
     FILE* fp = fopen(path, "ab");
-    if (fp) { fprintf(fp, "%s\n", name); fclose(fp); }
+    if (!fp) return 0;
+    int written = fprintf(fp, "%s\n", name);
+    return fclose(fp) == 0 && written > 0;
 }
 
 static u32 savedata_file_type(const char* save_path, const char* name)
@@ -587,9 +592,42 @@ static u32 savedata_file_type(const char* save_path, const char* name)
          ? CELL_SAVEDATA_FILETYPE_SECUREFILE : t;
 }
 
+static int mlb15_payload_name(const char* name)
+{
+    if (name[0] != 'S') return 0;
+    size_t digits = strspn(name + 1, "0123456789");
+    return digits > 0 && digits <= 5 && !name[digits + 1];
+}
+
+/* Older builds appended each secure payload to PARAM.PFD in write order.
+ * MLB 15's Franchise and RTTS slots expect a single such payload. Keep the
+ * older files on disk until the guest successfully replaces the slot. */
+static void mlb15_latest_payload(const char* save_path, const char* dir_name,
+                                 char latest[CELL_SAVEDATA_FILENAME_SIZE])
+{
+    if (strncmp(dir_name, "BCUS00236_FRAN_", 15) &&
+        strncmp(dir_name, "BCUS00236_CARR_", 15)) return;
+
+    char path[1024], name[64];
+    pfd_path(save_path, path, sizeof(path));
+    FILE* fp = fopen(path, "rb");
+    if (!fp) return;
+    while (fgets(name, sizeof(name), fp)) {
+        name[strcspn(name, "\r\n")] = 0;
+        if (!mlb15_payload_name(name)) continue;
+        int len = snprintf(path, sizeof(path), "%s/%s", save_path, name);
+        if (len < 0 || (size_t)len >= sizeof(path)) continue;
+        HOST_STAT_T st;
+        if (HOST_STAT(path, &st) == 0 && st.st_size > 0 && !dir_exists(path))
+            strcpy(latest, name);
+    }
+    fclose(fp);
+}
+
 /* Enumerate files in a save directory. Returns count, fills fileList up to max. */
 static u32 enumerate_save_files(const char* save_path,
-                                 CellSaveDataFileStat* fileList, u32 max)
+                                 CellSaveDataFileStat* fileList, u32 max,
+                                 const char* preferred_payload)
 {
     u32 count = 0;
 
@@ -605,9 +643,13 @@ static u32 enumerate_save_files(const char* save_path,
         do {
             if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || savedata_system_file(fd.cFileName))
                 continue;
+            u32 type = savedata_file_type(save_path, fd.cFileName);
+            if (preferred_payload[0] && type == CELL_SAVEDATA_FILETYPE_SECUREFILE &&
+                mlb15_payload_name(fd.cFileName) && strcmp(fd.cFileName, preferred_payload))
+                continue;
             if (count < max && fileList) {
                 memset(&fileList[count], 0, sizeof(CellSaveDataFileStat));
-                fileList[count].fileType = savedata_file_type(save_path, fd.cFileName);
+                fileList[count].fileType = type;
                 strncpy(fileList[count].fileName, fd.cFileName,
                         CELL_SAVEDATA_FILENAME_SIZE - 1);
                 ULARGE_INTEGER sz;
@@ -642,9 +684,13 @@ static u32 enumerate_save_files(const char* save_path,
             if (S_ISDIR(st.st_mode))
                 continue;
 #endif
+            u32 type = savedata_file_type(save_path, de->d_name);
+            if (preferred_payload[0] && type == CELL_SAVEDATA_FILETYPE_SECUREFILE &&
+                mlb15_payload_name(de->d_name) && strcmp(de->d_name, preferred_payload))
+                continue;
             if (count < max && fileList) {
                 memset(&fileList[count], 0, sizeof(CellSaveDataFileStat));
-                fileList[count].fileType = savedata_file_type(save_path, de->d_name);
+                fileList[count].fileType = type;
                 strncpy(fileList[count].fileName, de->d_name,
                         CELL_SAVEDATA_FILENAME_SIZE - 1);
                 fileList[count].st_size = (u64)st.st_size;
@@ -751,7 +797,7 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
         int failed = wrote != write_size;
         if (fclose(fp) != 0) failed = 1;
         if (!failed && set->fileType == CELL_SAVEDATA_FILETYPE_SECUREFILE)
-            pfd_add(save_path, name);
+            failed = !pfd_add(save_path, name);
         return failed ? CELL_SAVEDATA_ERROR_ACCESS_ERROR : (s32)wrote;
     }
 
@@ -766,9 +812,9 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
 
 /* Write PARAM.SFO as a real binary PSF (layout in ps3_psf.h). The old simplified text file was not a
  * PSF, so RPCS3 and a PS3 rejected the save. */
-static void write_param_sfo(const char* save_path, const CellSaveDataSystemFileParam* param)
+static int write_param_sfo(const char* save_path, const CellSaveDataSystemFileParam* param)
 {
-    if (!param) return;
+    if (!param) return 0;
 
     char sfo_path[1024];
     snprintf(sfo_path, sizeof(sfo_path), "%s/PARAM.SFO", save_path);
@@ -778,7 +824,7 @@ static void write_param_sfo(const char* save_path, const CellSaveDataSystemFileP
     }
 #endif
 
-    /* SAVEDATA_DIRECTORY is the last path component of the save directory */
+    /* SAVEDATA_DIRECTORY is the last path component of the save directory. */
     const char* dir = save_path;
     for (const char* q = save_path; *q; q++)
         if ((*q == '/' || *q == '\\') && q[1]) dir = q + 1;
@@ -793,12 +839,12 @@ static void write_param_sfo(const char* save_path, const CellSaveDataSystemFileP
 
     uint8_t buf[4096];
     size_t n = ps3_psf_build(buf, sizeof buf, dir, title, sub, detail, param->attribute, lp);
-    if (!n) return;
+    if (!n) return 0;
 
     FILE* fp = fopen(sfo_path, "wb");
-    if (!fp) return;
-    fwrite(buf, 1, n, fp);
-    fclose(fp);
+    if (!fp) return 0;
+    size_t written = fwrite(buf, 1, n, fp);
+    return fclose(fp) == 0 && written == n;
 }
 
 /* Read PARAM.SFO: a binary PSF, or the old simplified text file that earlier builds wrote (existing saves keep
@@ -854,6 +900,100 @@ static void read_param_sfo(const char* save_path, CellSaveDataSystemFileParam* p
     }
 }
 
+/* Transaction directories contain flat savedata files. Leave unexpected
+ * subdirectories alone instead of recursively deleting host data. */
+static void discard_save_directory(const char* path)
+{
+    char file_path[2048];
+#ifdef _WIN32
+    char search[2048];
+    snprintf(search, sizeof(search), "%s/*", path);
+    WIN32_FIND_DATAA fd;
+    HANDLE search_handle = FindFirstFileA(search, &fd);
+    if (search_handle != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            snprintf(file_path, sizeof(file_path), "%s/%s", path, fd.cFileName);
+            remove(file_path);
+        } while (FindNextFileA(search_handle, &fd));
+        FindClose(search_handle);
+    }
+#else
+    DIR* dp = opendir(path);
+    if (dp) {
+        struct dirent* entry;
+        while ((entry = readdir(dp)) != NULL) {
+            if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+            snprintf(file_path, sizeof(file_path), "%s/%s", path, entry->d_name);
+            if (!dir_exists(file_path)) remove(file_path);
+        }
+        closedir(dp);
+    }
+#endif
+    if (HOST_RMDIR(path) != 0 && errno != ENOENT)
+        printf("[cellSaveData] Left files in '%s'\n", path);
+}
+
+static s32 savedata_file_callbacks(const char* save_path, CellSaveDataFileCallback func_file,
+                                   u32 userdata)
+{
+    u32 exc_size = 0;
+    while (1) {
+        CellSaveDataFileSet file_set;
+        s32 result = dispatch_func_file((u32)(uintptr_t)func_file, &userdata, exc_size, &file_set);
+        if (result == CELL_SAVEDATA_CBRESULT_ERR_NODATA) return CELL_SAVEDATA_ERROR_NODATA;
+        if (result < 0) return CELL_SAVEDATA_ERROR_CBRESULT;
+        if (result != CELL_SAVEDATA_CBRESULT_OK_NEXT) return CELL_OK;
+        s32 exc = process_file_op(save_path, &file_set);
+        printf("[cellSaveData] file op=%u type=%u name='%s' off=%u size=%u buf=%u -> %d\n",
+               file_set.fileOperation, file_set.fileType, file_set.fileName ? file_set.fileName : "",
+               file_set.fileOffset, file_set.fileSize, file_set.fileBufSize, exc);
+        if (exc < 0) return exc;
+        exc_size = (u32)exc;
+    }
+}
+
+static s32 recreate_save(const char* save_path, const char* dir_name,
+                         const CellSaveDataSystemFileParam* params,
+                         CellSaveDataFileCallback func_file, u32 userdata)
+{
+    char transaction[1024], stage[1024], previous[1024];
+    ensure_dirs(s_save_root);
+    /* An interrupted write can leave a staging directory behind. Reserve a
+     * different directory on retry and keep any previous backup recoverable. */
+    for (unsigned attempt = 0; ; attempt++) {
+        int len = snprintf(transaction, sizeof(transaction), "%s/.%s.recreate-%lu-%u",
+                           s_save_root, dir_name, (unsigned long)HOST_PID(), attempt);
+        if (len < 0 || (size_t)len >= sizeof(transaction)) return CELL_SAVEDATA_ERROR_PARAM;
+        len = snprintf(stage, sizeof(stage), "%s/%s", transaction, dir_name);
+        if (len < 0 || (size_t)len >= sizeof(stage)) return CELL_SAVEDATA_ERROR_PARAM;
+        len = snprintf(previous, sizeof(previous), "%s/.previous", transaction);
+        if (len < 0 || (size_t)len >= sizeof(previous)) return CELL_SAVEDATA_ERROR_PARAM;
+        if (HOST_MKDIR(transaction) == 0) break;
+        if (errno != EEXIST || attempt == 99) return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+    }
+
+    s32 result = CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+    if (HOST_MKDIR(stage) == 0 && write_param_sfo(stage, params)) {
+        result = func_file ? savedata_file_callbacks(stage, func_file, userdata) : CELL_OK;
+    }
+    if (result == CELL_OK) {
+        int had_previous = dir_exists(save_path);
+        if (had_previous && rename(save_path, previous) != 0) {
+            result = CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+        } else if (rename(stage, save_path) != 0) {
+            result = CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+            if (had_previous && rename(previous, save_path) != 0)
+                printf("[cellSaveData] Could not restore '%s'; backup is at '%s'\n", save_path, previous);
+        } else if (had_previous) {
+            discard_save_directory(previous);
+        }
+    }
+    discard_save_directory(stage);
+    HOST_RMDIR(transaction);
+    return result;
+}
+
 /* Core save/load implementation shared by List/Fixed/Auto variants */
 /* Saves in flight, for a host-side quit (cellSysutil.c ps3_host_quit): it
  * waits for this to reach 0 so it never cuts a save file short. */
@@ -884,9 +1024,14 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
                                 CellSaveDataFileCallback funcFile,
                                 void* userdata)
 {
-    if (!dirName || !funcStat)
+    if (!dirName || !dirName[0] || dirName[0] == '.' || !funcStat ||
+        strnlen(dirName, CELL_SAVEDATA_DIRNAME_SIZE) == CELL_SAVEDATA_DIRNAME_SIZE ||
+        strchr(dirName, '/') || strchr(dirName, '\\') || strchr(dirName, ':'))
         return CELL_SAVEDATA_ERROR_PARAM;
 
+    char directory[CELL_SAVEDATA_DIRNAME_SIZE];
+    strcpy(directory, dirName);
+    dirName = directory;
     char save_path[1024];
     build_save_path(save_path, sizeof(save_path), dirName);
 
@@ -913,7 +1058,9 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
         fileList = (CellSaveDataFileStat*)calloc(file_list_max, sizeof(CellSaveDataFileStat));
         if (!fileList) return CELL_SAVEDATA_ERROR_INTERNAL;
         if (!is_new) {
-            fileNum = enumerate_save_files(save_path, fileList, file_list_max);
+            char preferred_payload[CELL_SAVEDATA_FILENAME_SIZE] = {0};
+            if (!is_save) mlb15_latest_payload(save_path, dirName, preferred_payload);
+            fileNum = enumerate_save_files(save_path, fileList, file_list_max, preferred_payload);
         }
     }
 
@@ -974,42 +1121,34 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
             return CELL_SAVEDATA_ERROR_NODATA;
         return CELL_SAVEDATA_ERROR_CBRESULT;
     }
-
-    /* Write PARAM.SFO if stat set provided params and we're saving */
-    if (is_save && statSet.setParam) {
-        ensure_dirs(save_path);
-        CellSaveDataSystemFileParam params;
-        memcpy(&params, statSet.setParam, sizeof(params));
-        params.attribute = ps3_bswap32(params.attribute);
-        write_param_sfo(save_path, &params);
-    }
-
-    /* Each NEXT callback requests one operation. LAST ends the sequence;
-     * its zero-initialized FileSet is not an implicit read request. */
-    if (funcFile && cbResult.result == CELL_SAVEDATA_CBRESULT_OK_NEXT) {
-        u32 exc_size = 0;
-        while (1) {
-            CellSaveDataFileSet fileSet;
-            cbResult.result = dispatch_func_file((u32)(uintptr_t)funcFile,
-                                                 &callback_userdata, exc_size, &fileSet);
-            if (cbResult.result != CELL_SAVEDATA_CBRESULT_OK_NEXT) break;
-            s32 exc = process_file_op(save_path, &fileSet);
-            printf("[cellSaveData] file op=%u type=%u name='%s' off=%u size=%u buf=%u -> %d\n",
-                   fileSet.fileOperation, fileSet.fileType,
-                   fileSet.fileName ? fileSet.fileName : "", fileSet.fileOffset,
-                   fileSet.fileSize, fileSet.fileBufSize, exc);
-            if (exc < 0) { free(fileList); return exc; }
-            exc_size = (u32)exc;
-        }
-    }
-
     free(fileList);
 
-    if (cbResult.result < 0) {
-        if (cbResult.result == CELL_SAVEDATA_CBRESULT_ERR_NODATA)
-            return CELL_SAVEDATA_ERROR_NODATA;
-        return CELL_SAVEDATA_ERROR_CBRESULT;
+    CellSaveDataSystemFileParam params;
+    u32 recreate_mode = statSet.reCreateMode & CELL_SAVEDATA_RECREATE_MASK;
+    int recreate = is_save && recreate_mode > CELL_SAVEDATA_RECREATE_NO_NOBROKEN;
+    if (is_save && recreate_mode > CELL_SAVEDATA_RECREATE_YES_RESET_OWNER)
+        return CELL_SAVEDATA_ERROR_PARAM;
+    if (recreate && cbResult.result != CELL_SAVEDATA_CBRESULT_OK_NEXT) return CELL_OK;
+    if (recreate && !statSet.setParam) return CELL_SAVEDATA_ERROR_PARAM;
+    if (is_save && statSet.setParam) {
+        memcpy(&params, statSet.setParam, sizeof(params));
+        params.attribute = ps3_bswap32(params.attribute);
     }
+
+    CellSaveDataFileCallback file_callback =
+        cbResult.result == CELL_SAVEDATA_CBRESULT_OK_NEXT ? funcFile : NULL;
+    s32 result = CELL_OK;
+    if (recreate) {
+        printf("[cellSaveData] Recreating '%s' (mode=0x%08X)\n", dirName, statSet.reCreateMode);
+        result = recreate_save(save_path, dirName, &params, file_callback, callback_userdata);
+    } else {
+        if (is_save && statSet.setParam) {
+            ensure_dirs(save_path);
+            if (!write_param_sfo(save_path, &params)) return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+        }
+        if (file_callback) result = savedata_file_callbacks(save_path, file_callback, callback_userdata);
+    }
+    if (result != CELL_OK) return result;
 
     printf("[cellSaveData] %s complete for '%s'\n",
            is_save ? "SAVE" : "LOAD", dirName);
