@@ -40,6 +40,10 @@ extern "C" {
  * Returns 0 on success, -1 on failure. */
 int rsx_d3d12_backend_init(u32 width, u32 height, const char* title);
 
+/* Set the RSX IO range whose rendered pixels the guest reads through main
+ * memory. Configure before starting the render thread. Zero bytes disables it. */
+void rsx_d3d12_backend_set_main_rt_readback_range(u32 io_offset, u32 bytes);
+
 /* Shut down the D3D12 backend and release all resources. */
 void rsx_d3d12_backend_shutdown(void);
 

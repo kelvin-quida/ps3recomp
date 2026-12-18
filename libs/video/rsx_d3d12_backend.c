@@ -152,6 +152,7 @@ typedef struct {
                          * shading G-buffers write 3-4 targets in one pass. */
     u32 rt_w, rt_h;     /* surface clip dims at record time (offscreen RT size) */
     u32 rt_fmt;         /* RSX surface colour format (SET_SURFACE_FORMAT [4:0]) */
+    u32 rt_pitch[4];    /* guest row pitch for the primary and additional colour targets */
     u32 zeta_off;       /* depth surface (SET_SURFACE_ZETA_OFFSET) when the surface has one */
     u8  rt_loc;         /* 1 = LOCAL, 2 = MAIN */
     u8  rt_mrt_loc[3];  /* 1 = LOCAL, 2 = MAIN */
@@ -380,6 +381,7 @@ typedef struct {
     u32 off, w, h, fmt; /* current contents (resource reused when dims match) */
     u32 pitch;
     u32 csum;           /* sparse checksum of the source bytes last uploaded */
+    u64 local_dma_stamp;
     int cube;           /* resource is a 6-face cube, sampled as TextureCube */
     u32 nmips;          /* mip levels in the resource (guest chain uploaded) */
     u32 raw_mips;       /* guest mips argument (fast-path cache key before layout calc) */
@@ -3873,6 +3875,21 @@ static u32 vp_tex_csum_bytes(u32 ea, u64 raw_nb)
     return tex_csum(vm_base + ea, nb);
 }
 
+static int vp_tex_source_unchanged(const VPTexSlot* slot, u64 raw_span)
+{
+    static int nocache = -1;
+    if (nocache < 0) {
+        const char* value = getenv("TEX_NOCACHE");
+        nocache = value ? atoi(value) : 0;
+    }
+    if (nocache) return 0;
+    /* A small change (e.g. a single scoreboard digit) can fall between all
+     * checksum samples. A completed SPU write invalidates the texture anyway. */
+    const u32 bytes = vp_clamp_vm_span(slot->off, raw_span);
+    return cellGcmLocalDmaStamp(slot->off, bytes) == slot->local_dma_stamp &&
+           vp_tex_csum_bytes(slot->off, raw_span) == slot->csum;
+}
+
 static int vp_tex_span_nonzero(u32 ea, u64 raw_nb)
 {
     extern uint8_t* vm_base;
@@ -4037,13 +4054,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
                 c->last_frame = s_d3d.frame_count;
                 c->raw_mips = mips;
                 if (c->used) return hi;
-                { static int nocache = -1;
-                  if (nocache < 0) { const char* e = getenv("TEX_NOCACHE");
-                                     nocache = e ? atoi(e) : 0; }
-                  if (!nocache) {
-                      u32 cs = vp_tex_csum_bytes(c->off, raw_span);
-                      if (cs == c->csum) { c->used = 1; return hi; }
-                  } }
+                if (vp_tex_source_unchanged(c, raw_span)) { c->used = 1; return hi; }
                 slot = hi;
             }
         }
@@ -4057,15 +4068,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
             c->last_frame = s_d3d.frame_count;
             c->raw_mips = mips;
             if (c->used) return i;                /* already bound this frame */
-            { static int nocache = -1;            /* TEX_NOCACHE=1: always re-upload */
-              if (nocache < 0) { const char* e = getenv("TEX_NOCACHE");
-                                 nocache = e ? atoi(e) : 0; }
-              if (nocache) { slot = i; break; } }
-            /* Held from an earlier frame: re-upload only if the guest bytes
-             * changed. Most of this scene's textures are static, and converting
-             * every one of them every frame was ~70% of the frame's CPU time. */
-            u32 cs = vp_tex_csum_bytes(c->off, raw_span);
-            if (cs == c->csum) { c->used = 1; return i; }
+            if (vp_tex_source_unchanged(c, raw_span)) { c->used = 1; return i; }
             slot = i; break;                      /* stale: fall through and redo */
         }
         /* A new texture takes an empty slot, else the one used least
@@ -4184,6 +4187,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     s_tex_hint[tex_hk] = slot + 1;
     VPTexSlot* t = &s_d3d.vp_tex[slot];
     t->last_frame = s_d3d.frame_count;
+    const u64 local_dma_stamp = cellGcmLocalDmaStamp(off, vp_clamp_vm_span(off, raw_span));
     /* The upload buffer's rows hold the DECODED image, so they are sized from
      * dst_row_bytes -- w * bpp is the source row, which is narrower for any
      * format rsx_texture_decode unpacks. */
@@ -4632,6 +4636,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     t->cube = cube; t->used = 1; t->nmips = nmips; t->raw_mips = mips;
     s_tex_hint[tex_hk] = slot + 1;
     t->csum = vp_tex_csum_bytes(off, raw_span);
+    t->local_dma_stamp = local_dma_stamp;
     return slot;
 }
 
@@ -4860,6 +4865,9 @@ static void rec_zeta(D3D12DrawRecord* dr)
 {
     const rsx_state* st = s_d3d.current_rsx_state;
     int sel = (st && st->color_target == 2) ? 1 : 0;
+    dr->rt_pitch[0] = st ? st->surface_color_pitch[sel] : 0;
+    for (int i = 1; i < 4; i++)
+        dr->rt_pitch[i] = st ? st->surface_color_pitch[i] : 0;
     dr->rt_loc = st ? rsx_dma_to_loc(st->surface_color_dma[sel]) : 1u;
     dr->rt_mrt_loc[0] = st ? rsx_dma_to_loc(st->surface_color_dma[1]) : 1u;
     dr->rt_mrt_loc[1] = st ? rsx_dma_to_loc(st->surface_color_dma[2]) : 1u;
@@ -6484,6 +6492,141 @@ static void d3d12_print_stats(void)
     fflush(stdout);
 }
 
+typedef struct {
+    u32 ea, guest_pitch;
+    int rt;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout;
+} MainRTReadback;
+
+static u32 s_main_rt_readback_first;
+static u64 s_main_rt_readback_end;
+
+void rsx_d3d12_backend_set_main_rt_readback_range(u32 io_offset, u32 bytes)
+{
+    s_main_rt_readback_first = io_offset;
+    s_main_rt_readback_end = (u64)io_offset + bytes;
+    cellGcmEnableLocalDmaTracking(bytes != 0);
+}
+
+static int main_rt_mapping_is_contiguous(u32 offset, u32 ea, u64 span)
+{
+    if (vp_clamp_vm_span(ea, span) != span || offset + span - 1u > UINT32_MAX)
+        return 0;
+    const u64 end = (u64)offset + span;
+    for (u64 page = ((u64)offset & ~0xFFFFFull) + 0x100000u;
+         page < end; page += 0x100000u) {
+        if (cellGcmResolveIO((u32)page) != ea + page - offset)
+            return 0;
+    }
+    return 1;
+}
+
+/* Some guest jobs consume a rendered image through CPU/SPU memory rather than
+ * sampling its RSX texture. Publish pitched A8R8G8B8 surfaces in guest byte
+ * order before returning from the submission that rendered them. */
+static ID3D12Resource* queue_main_rt_readbacks(const u32* pitches,
+                                               MainRTReadback* copies, unsigned* count)
+{
+    u64 bytes = 0;
+    for (int i = 0; i < MAX_OFF_RTS; i++) {
+        const OffRT* r = &s_d3d.off_rt[i];
+        const u32 pitch = pitches[i];
+        if (!pitch || !r->res || r->loc != 2u || r->is_ds_copy ||
+            (r->w == 1u && r->h == 1u) || r->w > 4096u ||
+            r->dxgi != DXGI_FORMAT_R8G8B8A8_UNORM || pitch < r->w * 4u)
+            continue;
+        const u32 ea = cellGcmResolveIO(r->off);
+        const u64 span = (u64)pitch * (r->h - 1u) + r->w * 4u;
+        if (r->off < s_main_rt_readback_first ||
+            (u64)r->off + span > s_main_rt_readback_end ||
+            !main_rt_mapping_is_contiguous(r->off, ea, span))
+            continue;
+
+        MainRTReadback* copy = &copies[(*count)++];
+        copy->rt = i;
+        copy->ea = ea;
+        copy->guest_pitch = pitch;
+        copy->layout.Offset = (bytes + 511u) & ~511ull;
+        copy->layout.Footprint = (D3D12_SUBRESOURCE_FOOTPRINT){
+            DXGI_FORMAT_R8G8B8A8_UNORM, r->rw, r->rh, 1, (r->rw * 4u + 255u) & ~255u
+        };
+        bytes = copy->layout.Offset + (u64)copy->layout.Footprint.RowPitch * r->rh;
+    }
+    if (!*count) return NULL;
+
+    D3D12_HEAP_PROPERTIES heap = {0};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC desc = {0};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* buffer = NULL;
+    if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
+            s_d3d.device, &heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&buffer)))
+        return NULL;
+
+    for (unsigned i = 0; i < *count; i++) {
+        const MainRTReadback* copy = &copies[i];
+        const OffRT* r = &s_d3d.off_rt[copy->rt];
+        const D3D12_RESOURCE_STATES previous = r->st;
+        off_rt_transition(copy->rt, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
+        dst.pResource = buffer;
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint = copy->layout;
+        src.pResource = r->res;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
+        off_rt_transition(copy->rt, previous);
+    }
+    return buffer;
+}
+
+static void finish_main_rt_readbacks(ID3D12Resource* buffer, const MainRTReadback* copies,
+                                      unsigned count)
+{
+    const MainRTReadback* last = &copies[count - 1u];
+    const D3D12_RANGE read = {0, (SIZE_T)(last->layout.Offset +
+        (u64)last->layout.Footprint.RowPitch * last->layout.Footprint.Height)};
+    wait_for_gpu();
+    void* mapped = NULL;
+    if (SUCCEEDED(buffer->lpVtbl->Map(buffer, 0, &read, &mapped)) && mapped) {
+        for (unsigned i = 0; i < count; i++) {
+            const MainRTReadback* copy = &copies[i];
+            OffRT* r = &s_d3d.off_rt[copy->rt];
+            const u64 span = (u64)copy->guest_pitch * (r->h - 1u) + r->w * 4u;
+            if (cellGcmResolveIO(r->off) != copy->ea ||
+                !main_rt_mapping_is_contiguous(r->off, copy->ea, span))
+                continue;
+            const u8* src = (const u8*)mapped + copy->layout.Offset;
+            u32 source_x[4096];
+            u8 guest_row[4096 * 4];
+            for (u32 x = 0; x < r->w; x++)
+                source_x[x] = (x * r->rw + r->rw / 2u) / r->w;
+            for (u32 y = 0; y < r->h; y++) {
+                const u32 sy = (y * r->rh + r->rh / 2u) / r->h;
+                const u8* row = src + (size_t)sy * copy->layout.Footprint.RowPitch;
+                for (u32 x = 0; x < r->w; x++) {
+                    const u8* px = row + source_x[x] * 4u;
+                    guest_row[x * 4u + 0] = px[3];
+                    guest_row[x * 4u + 1] = px[0];
+                    guest_row[x * 4u + 2] = px[1];
+                    guest_row[x * 4u + 3] = px[2];
+                }
+                cellGcmWriteRenderTargetRow(copy->ea + y * copy->guest_pitch, guest_row, r->w * 4u);
+            }
+            off_surface_capture_csum(r->loc, r->off, r->byte_size,
+                                     &r->guest_ea, &r->guest_probe_len, &r->guest_csum);
+        }
+        const D3D12_RANGE written = {0, 0};
+        buffer->lpVtbl->Unmap(buffer, 0, &written);
+    }
+    buffer->lpVtbl->Release(buffer);
+}
+
 static void render_frame(void)
 {
     double _rf0 = perf_on() ? perf_now() : 0.0;
@@ -6811,12 +6954,17 @@ static void render_frame(void)
             off_ds_get(dr->zeta_off, dr->rt_w, dr->rt_h, dr->zeta_loc);
         for (int _u = 0; _u < 16; _u++) dr->tex_ds[_u] = -1;   /* set below for draws */
     }
+    u32 main_rt_pitches[MAX_OFF_RTS] = {0};
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &s_d3d.draws[_d];
         if (!dr->is_vp || dr->no_color) continue;
         int color_writes = dr->is_clear ? ((dr->clear_mask & 0xF0u) != 0) : (dr->cmask != 0);
+        const int pitched_argb = ((dr->rt_fmt >> 8) & 0xFu) == 1u &&
+                                  (dr->rt_fmt & 0x1Fu) == CELL_GCM_SURFACE_A8R8G8B8;
         if (dr->rt_off) {
-            off_rt_get(dr->rt_off, dr->rt_w, dr->rt_h, dr->rt_fmt, dr->rt_loc, 0);
+            int rt = off_rt_get(dr->rt_off, dr->rt_w, dr->rt_h, dr->rt_fmt, dr->rt_loc, 0);
+            if (rt >= 0 && color_writes)
+                main_rt_pitches[rt] = pitched_argb && dr->rt_loc == 2u ? dr->rt_pitch[0] : 0;
             if (color_writes) {
                 int ds = off_ds_find_loc(dr->rt_off, dr->rt_loc);
                 if (ds >= 0 && s_d3d.off_ds[ds].write_epoch != s_d3d.present_epoch &&
@@ -6826,7 +6974,9 @@ static void render_frame(void)
         }
         for (int _m = 0; _m < 3; _m++) {
             if (dr->rt_mrt[_m]) {
-                off_rt_get(dr->rt_mrt[_m], dr->rt_w, dr->rt_h, dr->rt_fmt, dr->rt_mrt_loc[_m], 0);
+                int rt = off_rt_get(dr->rt_mrt[_m], dr->rt_w, dr->rt_h, dr->rt_fmt, dr->rt_mrt_loc[_m], 0);
+                if (rt >= 0 && color_writes)
+                    main_rt_pitches[rt] = pitched_argb && dr->rt_mrt_loc[_m] == 2u ? dr->rt_pitch[_m + 1] : 0;
                 if (color_writes) {
                     int ds = off_ds_find_loc(dr->rt_mrt[_m], dr->rt_mrt_loc[_m]);
                     if (ds >= 0 && s_d3d.off_ds[ds].write_epoch != s_d3d.present_epoch &&
@@ -8635,6 +8785,11 @@ skip_dump_consider: ;
         }
     }
 
+    MainRTReadback main_rt_copies[MAX_OFF_RTS];
+    unsigned main_rt_count = 0;
+    ID3D12Resource* main_rt_buffer =
+        queue_main_rt_readbacks(main_rt_pitches, main_rt_copies, &main_rt_count);
+
     /* Close and execute */
     {
         HRESULT hr_close = s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
@@ -8648,6 +8803,8 @@ skip_dump_consider: ;
     }
     ID3D12CommandList* cmd_lists[] = {(ID3D12CommandList*)s_d3d.cmd_list};
     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cmd_lists);
+    if (main_rt_buffer)
+        finish_main_rt_readbacks(main_rt_buffer, main_rt_copies, main_rt_count);
 
     /* D3D12_IQ=1: drain the debug layer's message queue after submitting the
      * frame. The legacy (is_vp=0) DrawInstanced path silently produced ZERO

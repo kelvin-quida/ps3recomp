@@ -32,7 +32,7 @@ def main():
         cmd = [cc, "/nologo", "/std:c17", "/O1", "/MT", "/w", "/D_CRT_SECURE_NO_WARNINGS",
                "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
                *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
-               "user32.lib", "gdi32.lib", "ole32.lib"]
+               "user32.lib", "gdi32.lib", "ole32.lib", "bcrypt.lib"]
         r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
         if r.returncode:
             print("FAIL: fixture did not build")

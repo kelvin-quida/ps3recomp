@@ -19,6 +19,40 @@ int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (
 u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
 u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; (void)offset; no_guest("located offset"); return 0; }
 u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
+void cellGcmWriteRenderTargetRow(u32 ea, const u8* row, u32 bytes)
+{
+    (void)ea; (void)row; (void)bytes; no_guest("render target writeback");
+}
+u64 cellGcmLocalDmaStamp(u32 ea, u32 size)
+{
+    (void)ea; (void)size; no_guest("local memory writes"); return 0;
+}
+void cellGcmEnableLocalDmaTracking(int enabled) { (void)enabled; }
+int cellGcm_pop_surface_inval(u8* loc, u32* off, u32* size)
+{
+    no_guest("surface invalidation"); return 0;
+}
+u32 cellGcm_2d_write_gen(void) { no_guest("2D writes"); return 0; }
+void cellGcm_gprof_take(u64* drain_ns, u64* wait_ns, u32* drain_calls, u32* vblank_now,
+                        u32* flip_wait, u32* flip_notdue, u32* flips_done)
+{
+    no_guest("GCM profiling");
+}
+void spu_coh_gprof_take(unsigned long long* calls, unsigned long long* cont,
+                        unsigned long long* sleeps, double* wait_sec)
+{
+    no_guest("SPU coherency profiling");
+}
+void cellSpurs_gprof_take(double* busy_sec, unsigned long long* runs, unsigned long long* idle_wakes)
+{
+    no_guest("SPURS profiling");
+}
+volatile int g_spu_edge_probe_enabled;
+void spu_edge_probe_on_flip(void) { no_guest("Edge flip"); }
+void spu_edge_probe_report_window(u32 frames, double wall_s, double spu_busy_s)
+{
+    no_guest("Edge profiling");
+}
 int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
 u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
 void rsx_reset_upload_claims(void) { no_guest("upload claims"); }
