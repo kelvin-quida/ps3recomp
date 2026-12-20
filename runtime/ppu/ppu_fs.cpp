@@ -401,18 +401,19 @@ static void cellFsOpen(ppu_context* ctx)
     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
     host_path(hpath, sizeof hpath, gpath);
 
-    /* NPDRM: see the note in sys_fs.c -- an EDAT is decrypted once into a cache
-     * file and that is opened in its place. */
-    { char dec_path[1200];
-      const char* use = edat_resolve(hpath, dec_path, sizeof dec_path);
-      if (use != hpath) snprintf(hpath, sizeof hpath, "%s", use); }
+    int acc = flags & 0x3;
+    /* Installation writes must target the original file, never its read cache. */
+    if (acc == CELL_FS_O_RDONLY && !(flags & (CELL_FS_O_CREAT | CELL_FS_O_TRUNC | CELL_FS_O_APPEND))) {
+        char dec_path[1200];
+        const char* use = edat_resolve(hpath, dec_path, sizeof dec_path);
+        if (use != hpath) snprintf(hpath, sizeof hpath, "%s", use);
+    }
 
     /* fopen() mode strings can't express the PS3/POSIX open semantics (e.g.
      * O_WRONLY without create+truncate, or O_CREAT without O_TRUNC), so build
      * real open() flags from the access mode (low 2 bits) + the modifiers, then
      * wrap the fd in a FILE* with fdopen() (which neither creates nor truncates
      * -- that was already decided by open()). */
-    int acc = flags & 0x3;
     int oflags = (acc == CELL_FS_O_RDWR)   ? O_RDWR
                : (acc == CELL_FS_O_WRONLY) ? O_WRONLY : O_RDONLY;
     if (flags & CELL_FS_O_CREAT)  oflags |= O_CREAT;

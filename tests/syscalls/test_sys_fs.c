@@ -29,7 +29,15 @@
 uint8_t* vm_base;
 uint32_t ppu_vm_size = 0x20000;           /* sys_fs_read clamps to it */
 const char* edat_resolve(const char* host_path, char* buf, size_t cap)
-{ (void)buf; (void)cap; return host_path; }                 /* no EDATs here */
+{
+    const char* name = strrchr(host_path, '/');
+    const char* backslash = strrchr(host_path, '\\');
+    if (backslash && (!name || backslash > name)) name = backslash;
+    if (name && strcmp(name + 1, "cached.bin") == 0 &&
+        (size_t)snprintf(buf, cap, "%s.dec", host_path) < cap)
+        return buf;
+    return host_path;
+}
 /* sys_fs.c's weak reference to cellGame.c: ld64 rejects an undefined weak
  * symbol (ELF links it as NULL), so the test defines it. No HDD game here. */
 const char* cellGame_get_hdd_title_id(void) { return NULL; }
@@ -125,6 +133,24 @@ static void test_flag_values(void)
     CHECK(CELL_FS_O_TRUNC  == F_TRUNC);
     CHECK(CELL_FS_O_APPEND == F_APPEND);
     CHECK(CELL_FS_O_ACCMODE == 3);
+}
+
+static void test_cached_file_open(void)
+{
+    host_put("cached.bin", "source");
+    host_put("cached.bin.dec", "cache");
+
+    int32_t fd = -1;
+    CHECK_RC(sys_open_named("cached.bin", F_WRONLY | F_CREAT | F_TRUNC, &fd), CELL_OK);
+    CHECK(write_all(fd, "replacement"));
+    CHECK_RC(sc(sys_fs_close, fd, 0, 0, 0, 0), CELL_OK);
+    CHECK(host_file_equals("cached.bin", "replacement"));
+    CHECK(host_file_equals("cached.bin.dec", "cache"));
+
+    CHECK_RC(sys_open_named("cached.bin", 0, &fd), CELL_OK);
+    CHECK_RC(sc(sys_fs_read, fd, A_BUF, 16, A_OUT, 0), CELL_OK);
+    CHECK(rd64(A_OUT) == 5 && memcmp(vm_base + A_BUF, "cache", 5) == 0);
+    CHECK_RC(sc(sys_fs_close, fd, 0, 0, 0, 0), CELL_OK);
 }
 
 static void test_open_flags(void)
@@ -359,6 +385,7 @@ int main(void)
     snprintf(g_sys_fs_root, sizeof g_sys_fs_root, "%s", s_root);
 
     test_flag_values();
+    test_cached_file_open();
     test_open_flags();
     test_lseek();
     test_dir_calls();
@@ -370,7 +397,7 @@ int main(void)
      * goes if everything else is gone). */
     {
         static const char* const files[] = {
-            "created.txt", "excl.txt", "seek.bin", "full.bin", "conc.bin",
+            "cached.bin", "cached.bin.dec", "created.txt", "excl.txt", "seek.bin", "full.bin", "conc.bin",
             "plain", "walk/a.txt", "walk/b.txt"
         };
         char p[600];

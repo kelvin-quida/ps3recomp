@@ -31,11 +31,28 @@ void ppu_guest_caller(char* out, size_t n) { if (n) out[0] = 0; }
 void ps3_vfs_ps3game_fallback(char* path, size_t cap) { (void)path; (void)cap; }
 void ydkj_host_bt(const char* tag) { (void)tag; }
 void ps3_hle_register_ctx(uint32_t, const char*, void (*)(ppu_context*)) {}
+#ifdef _WIN32
+int ps3_iso_stat(const char*, uint64_t*, int*) { return -1; }
+int ps3_iso_open(const char*) { return -1; }
+void ps3_iso_close(int) {}
+int64_t ps3_iso_size(int) { return -1; }
+int64_t ps3_iso_pread(int, uint64_t, void*, uint64_t) { return -1; }
+int ps3_iso_opendir(const char*) { return -1; }
+int ps3_iso_readdir(int, char*, size_t, int*, uint64_t*) { return -1; }
+void ps3_iso_closedir(int) {}
+#endif
 }
 /* ps3_dev_flash_path (runtime/platform), which host_path calls for /dev_flash: the real one, it needs nothing. */
 #include "../../platform/ps3_dev_flash.c"
 ps3_guest_caller_fn g_ps3_guest_caller = nullptr;
-const char* edat_resolve(const char* host_path, char* buf, size_t cap) { (void)buf; (void)cap; return host_path; }
+static int cache_lookups;
+const char* edat_resolve(const char* host_path, char* buf, size_t cap)
+{
+    (void)buf;
+    (void)cap;
+    cache_lookups++;
+    return host_path;
+}
 
 static uint32_t rd32(uint32_t a) { uint32_t v; memcpy(&v, vm_base + a, 4); return __builtin_bswap32(v); }
 static uint64_t rd64(uint32_t a) { uint64_t v; memcpy(&v, vm_base + a, 8); return __builtin_bswap64(v); }
@@ -103,6 +120,7 @@ int main(int argc, char** argv)
     cellFsOpen(&ctx);
     const uint32_t fd = rd32(FDP);
     CHECK((uint32_t)ctx.gpr[3] == 0, "cellFsOpen(O_RDWR|O_CREAT) returns CELL_OK (fd %u)", fd);
+    CHECK(cache_lookups == 0, "writable open skips the read cache");
     if ((uint32_t)ctx.gpr[3] != 0) { printf("FAIL (could not create %s)\n", host); return 1; }
 
     /* Write a 512-byte header, then read straight on: the file ends at the
@@ -139,6 +157,16 @@ int main(int argc, char** argv)
     CHECK(dn >= 32 && disk[0] == 0xAB && disk[15] == 0xAB && disk[16] == 0xCD && disk[31] == 0xCD &&
           (dn < 33 || disk[32] == 0xAB),
           "host file: header, then the 16 bytes written after the read at offset 16");
+
+    memset(&ctx, 0, sizeof ctx);
+    ctx.gpr[3] = PATH; ctx.gpr[4] = CELL_FS_O_RDONLY; ctx.gpr[5] = FDP;
+    cellFsOpen(&ctx);
+    CHECK((uint32_t)ctx.gpr[3] == CELL_OK && cache_lookups == 1,
+          "read-only open checks the read cache");
+    if ((uint32_t)ctx.gpr[3] == CELL_OK) {
+        ctx.gpr[3] = rd32(FDP);
+        cellFsClose(&ctx);
+    }
     remove(host);
     printf("%s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;
