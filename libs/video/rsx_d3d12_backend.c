@@ -6559,6 +6559,148 @@ static int main_rt_mapping_is_contiguous(u32 offset, u32 ea, u64 span)
     return 1;
 }
 
+typedef struct {
+    int rt;
+    u32 off, ea, w, h, rw, rh, guest_pitch, byte_size;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout;
+} SmallMainRTReadback;
+
+#define SMALL_MAIN_RB_MAX_COPIES 16
+#define SMALL_MAIN_RB_MAX_SPAN   4096u
+static ID3D12Resource* s_small_main_rb[FRAME_COUNT];
+static u64 s_small_main_rb_cap[FRAME_COUNT];
+static SmallMainRTReadback s_small_main_rb_copies[FRAME_COUNT][SMALL_MAIN_RB_MAX_COPIES];
+static unsigned s_small_main_rb_count[FRAME_COUNT];
+
+static void complete_small_main_rt_readbacks(u32 slot)
+{
+    const unsigned count = s_small_main_rb_count[slot];
+    ID3D12Resource* buffer = s_small_main_rb[slot];
+    if (!buffer || !count) return;
+
+    const SmallMainRTReadback* last = &s_small_main_rb_copies[slot][count - 1u];
+    const D3D12_RANGE read = {0, (SIZE_T)(last->layout.Offset +
+        (u64)last->layout.Footprint.RowPitch * last->layout.Footprint.Height)};
+    void* mapped = NULL;
+    if (SUCCEEDED(buffer->lpVtbl->Map(buffer, 0, &read, &mapped)) && mapped) {
+        for (unsigned i = 0; i < count; i++) {
+            const SmallMainRTReadback* copy = &s_small_main_rb_copies[slot][i];
+            const u64 span = (u64)copy->guest_pitch * (copy->h - 1u) + (u64)copy->w * 4u;
+            if (cellGcmResolveIO(copy->off) != copy->ea ||
+                !main_rt_mapping_is_contiguous(copy->off, copy->ea, span))
+                continue;
+            const u8* src = (const u8*)mapped + copy->layout.Offset;
+            u32 source_x[64];
+            u8 guest_row[64 * 4];
+            for (u32 x = 0; x < copy->w; x++)
+                source_x[x] = (x * copy->rw + copy->rw / 2u) / copy->w;
+            for (u32 y = 0; y < copy->h; y++) {
+                const u32 sy = (y * copy->rh + copy->rh / 2u) / copy->h;
+                const u8* row = src + (size_t)sy * copy->layout.Footprint.RowPitch;
+                for (u32 x = 0; x < copy->w; x++) {
+                    const u8* px = row + source_x[x] * 4u;
+                    guest_row[x * 4u + 0] = px[3];
+                    guest_row[x * 4u + 1] = px[0];
+                    guest_row[x * 4u + 2] = px[1];
+                    guest_row[x * 4u + 3] = px[2];
+                }
+                cellGcmWriteRenderTargetRow(copy->ea + y * copy->guest_pitch,
+                                            guest_row, copy->w * 4u);
+            }
+            if (copy->rt >= 0 && copy->rt < MAX_OFF_RTS) {
+                OffRT* r = &s_d3d.off_rt[copy->rt];
+                if (r->res && r->loc == 2u && r->off == copy->off)
+                    off_surface_capture_csum(2u, copy->off, copy->byte_size,
+                                             &r->guest_ea, &r->guest_probe_len,
+                                             &r->guest_csum);
+            }
+        }
+        const D3D12_RANGE written = {0, 0};
+        buffer->lpVtbl->Unmap(buffer, 0, &written);
+    }
+    s_small_main_rb_count[slot] = 0;
+}
+
+static void queue_small_main_rt_readbacks(u32 slot, const u32* pitches)
+{
+    unsigned count = 0;
+    u64 bytes = 0;
+    for (int i = 0; i < MAX_OFF_RTS && count < SMALL_MAIN_RB_MAX_COPIES; i++) {
+        const OffRT* r = &s_d3d.off_rt[i];
+        const u32 pitch = pitches[i];
+        if (!pitch || !r->res || r->loc != 2u || r->is_ds_copy ||
+            (r->w == 1u && r->h == 1u) ||
+            r->w == 0u || r->h == 0u || r->w > 64u || r->h > 64u ||
+            r->dxgi != DXGI_FORMAT_R8G8B8A8_UNORM || pitch < r->w * 4u)
+            continue;
+        const u64 span = (u64)pitch * (r->h - 1u) + (u64)r->w * 4u;
+        if (span > SMALL_MAIN_RB_MAX_SPAN)
+            continue;
+        const u64 end = (u64)r->off + span;
+        if ((r->off >= s_main_rt_readback_first && end <= s_main_rt_readback_end) ||
+            (r->off >= s_main_rt_sync_first && end <= s_main_rt_sync_end))
+            continue;
+        const u32 ea = cellGcmResolveIO(r->off);
+        if (!ea || !main_rt_mapping_is_contiguous(r->off, ea, span))
+            continue;
+
+        SmallMainRTReadback* copy = &s_small_main_rb_copies[slot][count++];
+        copy->rt = i;
+        copy->off = r->off;
+        copy->ea = ea;
+        copy->w = r->w;
+        copy->h = r->h;
+        copy->rw = r->rw;
+        copy->rh = r->rh;
+        copy->guest_pitch = pitch;
+        copy->byte_size = r->byte_size;
+        copy->layout.Offset = (bytes + 511u) & ~511ull;
+        copy->layout.Footprint = (D3D12_SUBRESOURCE_FOOTPRINT){
+            DXGI_FORMAT_R8G8B8A8_UNORM, r->rw, r->rh, 1, (r->rw * 4u + 255u) & ~255u
+        };
+        bytes = copy->layout.Offset + (u64)copy->layout.Footprint.RowPitch * r->rh;
+    }
+    if (!count) return;
+
+    if (!s_small_main_rb[slot] || s_small_main_rb_cap[slot] < bytes) {
+        if (s_small_main_rb[slot]) {
+            s_small_main_rb[slot]->lpVtbl->Release(s_small_main_rb[slot]);
+            s_small_main_rb[slot] = NULL;
+            s_small_main_rb_cap[slot] = 0;
+        }
+        D3D12_HEAP_PROPERTIES heap = {0};
+        heap.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC desc = {0};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = bytes;
+        desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
+                s_d3d.device, &heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+                &IID_ID3D12Resource, (void**)&s_small_main_rb[slot])))
+            return;
+        s_small_main_rb_cap[slot] = bytes;
+    }
+
+    for (unsigned i = 0; i < count; i++) {
+        const SmallMainRTReadback* copy = &s_small_main_rb_copies[slot][i];
+        const OffRT* r = &s_d3d.off_rt[copy->rt];
+        const D3D12_RESOURCE_STATES previous = r->st;
+        off_rt_transition(copy->rt, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
+        dst.pResource = s_small_main_rb[slot];
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint = copy->layout;
+        src.pResource = r->res;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
+        off_rt_transition(copy->rt, previous);
+    }
+    s_small_main_rb_count[slot] = count;
+}
+
 /* Some guest jobs consume a rendered image through CPU/SPU memory rather than
  * sampling its RSX texture. Publish pitched A8R8G8B8 surfaces in guest byte
  * order before returning from the submission that rendered them. */
@@ -6714,6 +6856,7 @@ static void render_frame(void)
             }
             s_tiny_rb_n[slot] = 0;
         }
+        complete_small_main_rt_readbacks(slot);
     }
     rdoc_frame_begin(s_d3d.draw_count);
 
@@ -7002,8 +7145,9 @@ static void render_frame(void)
                                   (dr->rt_fmt & 0x1Fu) == CELL_GCM_SURFACE_A8R8G8B8;
         if (dr->rt_off) {
             int rt = off_rt_get(dr->rt_off, dr->rt_w, dr->rt_h, dr->rt_fmt, dr->rt_loc, 0);
-            if (rt >= 0 && color_writes)
+            if (rt >= 0 && color_writes) {
                 main_rt_pitches[rt] = pitched_argb && dr->rt_loc == 2u ? dr->rt_pitch[0] : 0;
+            }
             if (color_writes) {
                 int ds = off_ds_find_loc(dr->rt_off, dr->rt_loc);
                 if (ds >= 0 && s_d3d.off_ds[ds].write_epoch != s_d3d.present_epoch &&
@@ -7014,8 +7158,9 @@ static void render_frame(void)
         for (int _m = 0; _m < 3; _m++) {
             if (dr->rt_mrt[_m]) {
                 int rt = off_rt_get(dr->rt_mrt[_m], dr->rt_w, dr->rt_h, dr->rt_fmt, dr->rt_mrt_loc[_m], 0);
-                if (rt >= 0 && color_writes)
+                if (rt >= 0 && color_writes) {
                     main_rt_pitches[rt] = pitched_argb && dr->rt_mrt_loc[_m] == 2u ? dr->rt_pitch[_m + 1] : 0;
+                }
                 if (color_writes) {
                     int ds = off_ds_find_loc(dr->rt_mrt[_m], dr->rt_mrt_loc[_m]);
                     if (ds >= 0 && s_d3d.off_ds[ds].write_epoch != s_d3d.present_epoch &&
@@ -8824,6 +8969,8 @@ skip_dump_consider: ;
         }
     }
 
+    queue_small_main_rt_readbacks(fi % FRAME_COUNT, main_rt_pitches);
+
     MainRTReadback main_rt_copies[MAX_OFF_RTS];
     unsigned main_rt_count = 0;
     ID3D12Resource* main_rt_buffer =
@@ -8844,6 +8991,10 @@ skip_dump_consider: ;
     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cmd_lists);
     if (main_rt_buffer)
         finish_main_rt_readbacks(main_rt_buffer, main_rt_copies, main_rt_count);
+    if (!s_present_this_frame && s_small_main_rb_count[fi % FRAME_COUNT] > 0) {
+        if (!main_rt_buffer) wait_for_gpu();
+        complete_small_main_rt_readbacks(fi % FRAME_COUNT);
+    }
 
     /* D3D12_IQ=1: drain the debug layer's message queue after submitting the
      * frame. The legacy (is_vp=0) DrawInstanced path silently produced ZERO
@@ -12660,6 +12811,14 @@ void rsx_d3d12_backend_shutdown(void)
     if (s_d3d.fence_event) CloseHandle(s_d3d.fence_event);
     if (s_d3d.cmd_list) s_d3d.cmd_list->lpVtbl->Release(s_d3d.cmd_list);
     if (s_d3d.tex_ring) s_d3d.tex_ring->lpVtbl->Release(s_d3d.tex_ring);
+    for (u32 i = 0; i < FRAME_COUNT; i++) {
+        if (s_small_main_rb[i]) {
+            s_small_main_rb[i]->lpVtbl->Release(s_small_main_rb[i]);
+            s_small_main_rb[i] = NULL;
+        }
+        s_small_main_rb_cap[i] = 0;
+        s_small_main_rb_count[i] = 0;
+    }
     for (u32 i = 0; i < FRAME_COUNT; i++) {
         if (s_d3d.cmd_allocators[i]) s_d3d.cmd_allocators[i]->lpVtbl->Release(s_d3d.cmd_allocators[i]);
         if (s_d3d.render_targets[i]) s_d3d.render_targets[i]->lpVtbl->Release(s_d3d.render_targets[i]);
