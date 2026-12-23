@@ -4659,6 +4659,21 @@ static u32   s_fpcb_prev_slot = 0;
 static u32   s_fpcb_prev_nc = 0;
 static u32   s_fpcb_prev_data[256 * 4];
 
+static struct {
+    u32 shader_hash, constant;
+    u8 signature[16];
+    float gain;
+} s_material_gain;
+
+void rsx_d3d12_backend_set_material_gain(u32 shader_hash, const u8 signature[16],
+                                       u32 constant, float gain)
+{
+    s_material_gain.shader_hash = shader_hash;
+    s_material_gain.constant = constant;
+    memcpy(s_material_gain.signature, signature, sizeof s_material_gain.signature);
+    s_material_gain.gain = gain;
+}
+
 /* Snapshot the VP constant bank + viewport epilogue for one draw into its
  * vp_cb slot. Runs at record time so every draw keeps the constants that
  * were live when the guest issued it. */
@@ -4687,6 +4702,19 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
                     fpc_tmp[ci * 4 + 1] = rsx_fp_sanitize_constant_word(rsx_fp_read_word(cp + 4));
                     fpc_tmp[ci * 4 + 2] = rsx_fp_sanitize_constant_word(rsx_fp_read_word(cp + 8));
                     fpc_tmp[ci * 4 + 3] = rsx_fp_sanitize_constant_word(rsx_fp_read_word(cp + 12));
+                }
+                const u32 texture = dr->tex[1].off;
+                if (meta->code_hash == s_material_gain.shader_hash && s_material_gain.shader_hash &&
+                    s_material_gain.constant < nconsts && dr->tex[1].set && !dr->tex[1].cube &&
+                    dr->tex[1].loc == 1u && (dr->tex[1].fmt & 0x9Fu) == 0x86u &&
+                    dr->tex[1].w == 512u && dr->tex[1].h == 512u &&
+                    vp_clamp_vm_span(texture, sizeof s_material_gain.signature) == sizeof s_material_gain.signature &&
+                    memcmp(vm_base + texture, s_material_gain.signature, sizeof s_material_gain.signature) == 0) {
+                    u32* bits = &fpc_tmp[s_material_gain.constant * 4u];
+                    float value;
+                    memcpy(&value, bits, sizeof value);
+                    value *= s_material_gain.gain;
+                    memcpy(bits, &value, sizeof value);
                 }
             }
         }
@@ -6500,12 +6528,21 @@ typedef struct {
 
 static u32 s_main_rt_readback_first;
 static u64 s_main_rt_readback_end;
+static u32 s_main_rt_sync_first;
+static u64 s_main_rt_sync_end;
 
 void rsx_d3d12_backend_set_main_rt_readback_range(u32 io_offset, u32 bytes)
 {
     s_main_rt_readback_first = io_offset;
     s_main_rt_readback_end = (u64)io_offset + bytes;
-    cellGcmEnableLocalDmaTracking(bytes != 0);
+    cellGcmEnableLocalDmaTracking(bytes != 0 || s_main_rt_sync_end > s_main_rt_sync_first);
+}
+
+void rsx_d3d12_backend_set_main_rt_sync_range(u32 io_offset, u32 bytes)
+{
+    s_main_rt_sync_first = io_offset;
+    s_main_rt_sync_end = (u64)io_offset + bytes;
+    cellGcmEnableLocalDmaTracking(bytes != 0 || s_main_rt_readback_end > s_main_rt_readback_first);
 }
 
 static int main_rt_mapping_is_contiguous(u32 offset, u32 ea, u64 span)
@@ -6537,9 +6574,10 @@ static ID3D12Resource* queue_main_rt_readbacks(const u32* pitches,
             continue;
         const u32 ea = cellGcmResolveIO(r->off);
         const u64 span = (u64)pitch * (r->h - 1u) + r->w * 4u;
-        if (r->off < s_main_rt_readback_first ||
-            (u64)r->off + span > s_main_rt_readback_end ||
-            !main_rt_mapping_is_contiguous(r->off, ea, span))
+        const u64 end = (u64)r->off + span;
+        const int in_readback_range = r->off >= s_main_rt_readback_first && end <= s_main_rt_readback_end;
+        const int in_sync_range = r->off >= s_main_rt_sync_first && end <= s_main_rt_sync_end;
+        if ((!in_readback_range && !in_sync_range) || !main_rt_mapping_is_contiguous(r->off, ea, span))
             continue;
 
         MainRTReadback* copy = &copies[(*count)++];
@@ -9119,6 +9157,32 @@ static void d3d12_present(void* ud, u32 buffer_id)
     }
 }
 
+static void d3d12_flush_offscreen_batch(void)
+{
+    const int present = s_present_this_frame;
+    s_d3d.merge_prev_draw = 0;
+    s_d3d.merge_run_dc = 0;
+    s_ix_run_valid = 0;
+    s_present_this_frame = 0;
+    render_frame();
+    s_present_this_frame = present;
+}
+
+static void d3d12_sync_main_rts(void* userdata)
+{
+    (void)userdata;
+    if (!s_d3d.initialized || s_main_rt_sync_first >= s_main_rt_sync_end) return;
+    for (u32 i = 0; i < s_d3d.draw_count; ++i) {
+        const D3D12DrawRecord* dr = &s_d3d.draws[i];
+        if (dr->rt_loc == 2u && dr->rt_off >= s_main_rt_sync_first &&
+            dr->rt_off < s_main_rt_sync_end && !dr->no_color &&
+            (dr->is_clear ? (dr->clear_mask & 0xF0u) : dr->cmask)) {
+            d3d12_flush_offscreen_batch();
+            return;
+        }
+    }
+}
+
 static void d3d12_flush_if_full(void)
 {
     if (!s_d3d.initialized || !s_d3d.draw_count) return;
@@ -9127,12 +9191,7 @@ static void d3d12_flush_if_full(void)
         s_d3d.vp_ib_offset + 65536u > VP_MAX_INDICES ||
         (s_d3d.gf_enabled && (s_d3d.gf_raw_offset + (4u * 1024u * 1024u) > GF_RAW_MAX_BYTES ||
                               s_d3d.gf_desc_count >= MAX_DRAWS - 4u))) {
-        s_d3d.merge_prev_draw = 0;
-        s_d3d.merge_run_dc = 0;
-        s_ix_run_valid = 0;
-        s_present_this_frame = 0;
-        render_frame();
-        s_present_this_frame = 1;
+        d3d12_flush_offscreen_batch();
     }
 }
 
@@ -12535,6 +12594,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     s_d3d12_backend.draw_indexed      = d3d12_draw_indexed;
     s_d3d12_backend.draw_immediate    = d3d12_draw_immediate;
     s_d3d12_backend.bind_texture      = d3d12_bind_texture;
+    s_d3d12_backend.sync_main_rts     = d3d12_sync_main_rts;
 
     rsx_set_backend(&s_d3d12_backend);
 

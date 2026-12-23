@@ -2666,6 +2666,11 @@ static int gcm_word_diag(void)
 static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u32 end_off)
 {
     extern u32 g_rsx_last_reference;
+    if (m == 0x1D74u) {
+        rsx_backend* backend = rsx_get_backend();
+        if (backend && backend->sync_main_rts)
+            backend->sync_main_rts(backend->userdata);
+    }
     /* NV4097 back-end write / texture-read semaphore release: the label lands
      * inside rsx_process_method, so publish `get` past the command first, as
      * for NV406E RELEASE. */

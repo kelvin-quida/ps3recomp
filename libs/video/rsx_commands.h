@@ -485,6 +485,9 @@ typedef struct rsx_backend {
 
     /* Texture */
     void (*bind_texture)(void* userdata, u32 unit, const rsx_texture_state* tex);
+
+    /* Publish pending CPU-readable targets before releasing a texture label. */
+    void (*sync_main_rts)(void* userdata);
 } rsx_backend;
 
 /* Register a backend. Call before any RSX processing. */

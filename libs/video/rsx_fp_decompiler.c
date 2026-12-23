@@ -1095,7 +1095,7 @@ static int rsx_fp_decompile_internal(
             break;
         case OP_TXP:
             if (shadow && shadow[tex_unit].enabled) {
-                snprintf(rhs, sizeof(rhs), "_rsx_shadow%u((%s).xyz / (%s).w)", tex_unit, a, a);
+                snprintf(rhs, sizeof(rhs), "_rsx_shadow_projected%u(%s)", tex_unit, a);
                 break;
             }
             if ((tex_cube_mask >> tex_unit) & 1u)
@@ -1443,8 +1443,19 @@ static int rsx_fp_decompile_internal(
         out_puts(&p, constants_decl);
     }
     if (shadow) for (u32 u = 0; u < 16; u++)
-        if ((sampled_units & (1u << u)) && shadow[u].enabled)
+        if ((sampled_units & (1u << u)) && shadow[u].enabled) {
             fp_shadow_helper(&p, u, tex_sep_mask, &shadow[u]);
+            /* An unprojectable point has no shadow contribution. In particular,
+             * zero w would send NaNs through the PCF weights and into the color. */
+            char projected[512];
+            snprintf(projected, sizeof projected,
+                "float4 _rsx_shadow_projected%u(float4 coordinate) {\n"
+                "    if (coordinate.w == 0.0) return 1.0;\n"
+                "    float3 projected = coordinate.xyz / coordinate.w;\n"
+                "    if (!all(isfinite(projected))) return 1.0;\n"
+                "    return _rsx_shadow%u(projected);\n}\n", u, u);
+            out_puts(&p, projected);
+        }
     /* Also wherever the body calls one: the unit scanners above skip an inline
      * constant only after a non-branch instruction, the body walk after any,
      * so a program with branches can desynchronise them. God of War:

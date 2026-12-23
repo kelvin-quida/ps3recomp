@@ -44,6 +44,14 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title);
  * memory. Configure before starting the render thread. Zero bytes disables it. */
 void rsx_d3d12_backend_set_main_rt_readback_range(u32 io_offset, u32 bytes);
 
+/* Optional additional range that must be visible at texture label release. */
+void rsx_d3d12_backend_set_main_rt_sync_range(u32 io_offset, u32 bytes);
+
+/* Scale the X component of one fragment constant for a specific BC1 material.
+ * The signature is the first two blocks of a 512x512 diffuse texture on unit 1. */
+void rsx_d3d12_backend_set_material_gain(u32 shader_hash, const u8 signature[16],
+                                       u32 constant, float gain);
+
 /* Shut down the D3D12 backend and release all resources. */
 void rsx_d3d12_backend_shutdown(void);
 
