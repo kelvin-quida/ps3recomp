@@ -1,15 +1,15 @@
-/* The legacy D3D12 path's draw-drop and flip counters, with no device: draws
+/* The legacy D3D12 path's texture cache, draw-drop and flip counters: draws
  * reach the backend before its pipeline is up, with a bad vertex count and
  * without vertex-program resources, and each is counted by reason.
  * D3D12_DROP_STATS_EVERY=<n> prints the line on the nth flip; unset, nothing
- * is printed. No window, GPU, guest memory or game data.
+ * is printed. No window, GPU or game data.
  * python3 tools/test_d3d12_drop_stats.py */
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include "../rsx_d3d12_backend.c"
 
-/* The fixture has no guest: none of these may be reached on its paths. */
+/* The fixture uses a synthetic guest buffer for the texture cache check. */
 u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
 static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
 CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
@@ -25,7 +25,9 @@ void cellGcmWriteRenderTargetRow(u32 ea, const u8* row, u32 bytes)
 }
 u64 cellGcmLocalDmaStamp(u32 ea, u32 size)
 {
-    (void)ea; (void)size; no_guest("local memory writes"); return 0;
+    if (!vm_base || ea >= ppu_vm_size || size > ppu_vm_size - ea)
+        no_guest("local memory writes");
+    return 0;
 }
 void cellGcmEnableLocalDmaTracking(int enabled) { (void)enabled; }
 int cellGcm_pop_surface_inval(u8* loc, u32* off, u32* size)
@@ -67,6 +69,22 @@ static int failures, checks;
 
 int main(void)
 {
+    /* A linear 256x256 team mask changes in the center of a row whose first
+     * bytes and the texture's tail are unchanged. No SPU DMA touched it. */
+    enum { mask_width = 256, mask_bytes = mask_width * mask_width, mask_ea = 128 };
+    static u8 guest[mask_ea + mask_bytes];
+    vm_base = guest;
+    ppu_vm_size = sizeof guest;
+    VPTexSlot mask = {.off = mask_ea, .fmt = 0xA1u};
+    mask.csum = vp_tex_csum_bytes(mask.off, mask_bytes, mask.fmt);
+    CHECK(vp_tex_source_unchanged(&mask, mask_bytes), "unchanged B8 mask is cached");
+    guest[mask_ea + 100 * mask_width + 128] = 0xFF;
+    CHECK(!vp_tex_source_unchanged(&mask, mask_bytes), "B8 mask changes between sparse samples invalidate the upload");
+    mask.csum = vp_tex_csum_bytes(mask.off, mask_bytes, mask.fmt);
+    CHECK(vp_tex_source_unchanged(&mask, mask_bytes), "updated B8 mask is cached");
+    vm_base = NULL;
+    ppu_vm_size = 0;
+
     /* Before the pipeline exists: both entry points drop as not_ready. */
     d3d12_draw_arrays(NULL, RSX_PRIMITIVE_TRIANGLES, 0, 3);
     d3d12_draw_indexed(NULL, RSX_PRIMITIVE_TRIANGLES, 0, 3);

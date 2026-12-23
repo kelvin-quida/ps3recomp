@@ -3798,16 +3798,13 @@ static u32 rsx_remap_to_d3d(u32 c1, u32 basef)
  * NV40 layout (matches RPCS3 convert_linear_swizzle). POT dims only, which is
  * what the hardware requires for swizzled textures. */
 
-/* Sparse FNV-1a over a texture's source bytes -- enough to notice an animated
- * surface changing, cheap enough to run on every bind. Kept a function rather
- * than a statement-expression macro so the file still compiles under MSVC;
- * ps3recomp builds with clang-cl, but titles like Tokyo Jungle drive the build
- * through the Visual Studio generator. */
-static u32 tex_csum(const u8* base, u32 nbytes)
+/* FNV-style checksum over texture source bytes. Sampling large surfaces keeps
+ * checks cheap when the caller can tolerate missed changes between samples. */
+static u32 tex_csum(const u8* base, u32 nbytes, int full)
 {
     u64 h = 14695981039346656037ULL;
     if (nbytes >= 8u) {
-        u32 step = nbytes > 1024u ? (nbytes / 128u) : 8u;
+        u32 step = !full && nbytes > 1024u ? (nbytes / 128u) : 8u;
         for (u32 i = 0; i + 7u < nbytes; i += step) {
             u64 w64; memcpy(&w64, base + i, 8);
             h = (h ^ w64) * 1099511628211ULL;
@@ -3867,12 +3864,15 @@ static u32 vp_clamp_vm_span(u32 ea, u64 raw_nb)
     return (raw_nb > 0xFFFFFFFFull) ? 0xFFFFFFFFu : (u32)raw_nb;
 }
 
-static u32 vp_tex_csum_bytes(u32 ea, u64 raw_nb)
+static u32 vp_tex_csum_bytes(u32 ea, u64 raw_nb, u32 fmt)
 {
     extern uint8_t* vm_base;
     u32 nb = vp_clamp_vm_span(ea, raw_nb);
     if (!nb) return 0u;
-    return tex_csum(vm_base + ea, nb);
+    /* B8 masks can change entirely inside a uniform border. For a 256x256
+     * linear mask, the sparse stride checks only the first eight pixels of
+     * every other row and the tail. Hash the full source to catch those writes. */
+    return tex_csum(vm_base + ea, nb, (fmt & 0x9Fu) == 0x81u);
 }
 
 static int vp_tex_source_unchanged(const VPTexSlot* slot, u64 raw_span)
@@ -3887,7 +3887,7 @@ static int vp_tex_source_unchanged(const VPTexSlot* slot, u64 raw_span)
      * checksum samples. A completed SPU write invalidates the texture anyway. */
     const u32 bytes = vp_clamp_vm_span(slot->off, raw_span);
     return cellGcmLocalDmaStamp(slot->off, bytes) == slot->local_dma_stamp &&
-           vp_tex_csum_bytes(slot->off, raw_span) == slot->csum;
+           vp_tex_csum_bytes(slot->off, raw_span, slot->fmt) == slot->csum;
 }
 
 static int vp_tex_span_nonzero(u32 ea, u64 raw_nb)
@@ -4188,6 +4188,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     VPTexSlot* t = &s_d3d.vp_tex[slot];
     t->last_frame = s_d3d.frame_count;
     const u64 local_dma_stamp = cellGcmLocalDmaStamp(off, vp_clamp_vm_span(off, raw_span));
+    const u32 csum = vp_tex_csum_bytes(off, raw_span, fmt);
     /* The upload buffer's rows hold the DECODED image, so they are sized from
      * dst_row_bytes -- w * bpp is the source row, which is narrower for any
      * format rsx_texture_decode unpacks. */
@@ -4635,7 +4636,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
     t->cube = cube; t->used = 1; t->nmips = nmips; t->raw_mips = mips;
     s_tex_hint[tex_hk] = slot + 1;
-    t->csum = vp_tex_csum_bytes(off, raw_span);
+    t->csum = csum;
     t->local_dma_stamp = local_dma_stamp;
     return slot;
 }
@@ -5118,14 +5119,14 @@ static void off_surface_capture_csum(u8 loc, u32 off, u32 nbytes,
     if (probe < 8u) return;
     *out_ea = ea;
     *out_len = probe;
-    *out_csum = tex_csum(vm_base + ea, probe);
+    *out_csum = tex_csum(vm_base + ea, probe, 0);
 }
 
 static int off_surface_guest_changed(u32 ea, u32 len, u32 csum)
 {
     extern uint8_t* vm_base;
     if (!vm_base || !ea || len < 8u) return 0;
-    return tex_csum(vm_base + ea, len) != csum;
+    return tex_csum(vm_base + ea, len, 0) != csum;
 }
 
 static inline int ranges_overlap_u32(u32 a, u32 sa, u32 b, u32 sb)
