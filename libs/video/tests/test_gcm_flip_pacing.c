@@ -5,9 +5,11 @@
  * completes nothing.
  * adaptive: an executed flip completes at max(execution, last completion +
  * one period), on whichever poll comes first, and never faster than one per
- * period; the beat is then only a poll. A flip the drain has not executed
- * never completes, and the vblank count and vblank pending bit stay on the
- * ticker in both modes.
+ * period; the beat is then only a poll.
+ * unlimited: an executed flip completes as soon as it is no longer pending
+ * presentation or actively presenting, without waiting for a display period.
+ * A flip the drain has not executed never completes, and the vblank count
+ * and vblank pending bit stay on the ticker in all modes.
  *
  * Built and run once per mode by tools/test_gcm_flip_pacing.py. The clock is
  * substituted, so nothing here depends on real time.
@@ -64,7 +66,9 @@ int main(int argc, char** argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     const int adaptive = argc > 1 && !strcmp(argv[1], "adaptive");
+    const int unlimited = argc > 1 && !strcmp(argv[1], "unlimited");
     if (adaptive) setenv("PS3RECOMP_GCM_FLIP_PACING", "adaptive", 1);
+    else if (unlimited) setenv("PS3RECOMP_GCM_FLIP_PACING", "unlimited", 1);
     else unsetenv("PS3RECOMP_GCM_FLIP_PACING");
     s_flip_clock = fake_clock;
     g_ps3_guest_caller = callback;
@@ -79,6 +83,7 @@ int main(int argc, char** argv)
     (void)cellGcmGetFlipStatus();
     p = take_and_deliver();
     if (adaptive) check(p == 2, "adaptive: the first executed flip completes on the next poll");
+    else if (unlimited) check(p == 2, "unlimited: the first executed flip completes on the next poll");
     else {
         check(p == 0, "fixed: a status poll completes nothing");
         cellGcmTickFlip();
@@ -102,27 +107,45 @@ int main(int argc, char** argv)
         check(!(GCM_PENDING_TAKE() & 2), "adaptive: still none at 16.0 ms");
         g_now = GCM_FLIP_PERIOD_NS;
         (void)cellGcmGetFlipStatus();
+    } else if (unlimited) {
+        p = take_and_deliver();
+        check(p == 2, "unlimited: completes at 5 ms without waiting for a 16.67 ms period");
+        check(flips == 2 && cellGcmGetFlipStatus() == CELL_GCM_FLIP_STATUS_DONE,
+              "unlimited: first 5 ms flip delivered DONE");
+        /* Flip 2b: held while pending presentation or actively presenting. */
+        cellGcmResetFlipStatus();
+        flip_executed();
+        s_flip_pending = 1;
+        (void)cellGcmGetFlipStatus();
+        check(!(GCM_PENDING_TAKE() & 2), "unlimited: held while s_flip_pending is set");
+        check(cellGcm_begin_flip_present() == 1, "unlimited: begin_flip_present takes pending flip");
+        (void)cellGcmGetFlipStatus();
+        check(!(GCM_PENDING_TAKE() & 2), "unlimited: held while s_flip_presenting is set");
+        cellGcm_end_flip_present();
     }
     p = take_and_deliver();
     if (adaptive) check(p == 2, "adaptive: a status poll completes it at exactly one period");
+    else if (unlimited) check(p == 2, "unlimited: end_flip_present completes it immediately");
     else check(p == 2, "fixed: the beat completes it whenever the beat comes");
-    check(flips == 2 && cellGcmGetFlipStatus() == CELL_GCM_FLIP_STATUS_DONE, "and it is delivered DONE");
+    check(flips == (unsigned)(unlimited ? 3 : 2) && cellGcmGetFlipStatus() == CELL_GCM_FLIP_STATUS_DONE,
+          "and it is delivered DONE");
 
-    /* 3: a late frame: executed 40 ms after the last completion. Adaptive
-     * completes it at once; fixed waits for the beat. */
+    /* 3: a late frame: executed 40 ms after the last completion. Adaptive/unlimited
+     * complete it at once; fixed waits for the beat. */
     g_now += 40 * MS;
     cellGcmResetFlipStatus();
     flip_executed();
     cellGcmSetWaitFlip();
     p = take_and_deliver();
     if (adaptive) check(p == 2, "adaptive: a late flip completes while the guest waits for it");
+    else if (unlimited) check(p == 2, "unlimited: a late flip completes while the guest waits for it");
     else {
         check(p == 0, "fixed: a late flip still waits for the beat");
         cellGcmTickFlip();
         p = take_and_deliver();
         check(p == 2, "fixed: which completes it");
     }
-    check(flips == 3, "its handler runs");
+    check(flips == (unsigned)(unlimited ? 4 : 3), "its handler runs");
 
     /* 4: a flip the drain has not executed never completes, however long. */
     g_now += 100 * MS;
@@ -140,7 +163,8 @@ int main(int argc, char** argv)
     p = GCM_PENDING_TAKE();
     check(s_vblank_count == v0 + 2 && (p & 1), "vblanks advance on the ticker in both modes");
 
-    printf("[gcm_flip_pacing %s] %s (%d failed)\n", adaptive ? "adaptive" : "fixed",
+    printf("[gcm_flip_pacing %s] %s (%d failed)\n",
+           adaptive ? "adaptive" : unlimited ? "unlimited" : "fixed",
            fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;
 }

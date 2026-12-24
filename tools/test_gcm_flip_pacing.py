@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory(prefix='gcm-flip-pacing-') as tmp:
                     '-I' + str(root / 'include'), '-I' + str(root / 'libs/video'),
                     str(root / 'libs/video/tests/test_gcm_flip_pacing.c'), *linker,
                     '-o', str(binary)], check=True)
-    for mode in ('fixed', 'adaptive'):
+    for mode in ('fixed', 'adaptive', 'unlimited'):
         result = subprocess.run([str(binary), mode], timeout=60, capture_output=True, text=True)
         print(result.stdout.strip())
         if result.returncode:

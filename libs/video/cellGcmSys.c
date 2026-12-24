@@ -119,6 +119,7 @@ static u32 s_current_display_buffer_id = 0;
  * presenting on a raw flip-count change raced the drain and showed empty or
  * mixed batches (wave: black flashes, layout flicker). */
 static volatile int s_flip_pending = 0;
+static volatile int s_flip_presenting = 0;
 /* A flip _cellGcmSetFlipCommand queued in the FIFO: | bufferId, bit 8 = ours. */
 #define GCM_FLIP_MARKER 0xFEAD0100u
 /* Flips queued into the command stream by gcm_flip_into_fifo, and how many of
@@ -147,7 +148,7 @@ static int gcm_flip_executed_take(void)
     if (s_flip_direct_pending) { s_flip_direct_pending = 0; return 1; }
     return 0;
 }
-static int s_flip_pacing = -1;              /* PS3RECOMP_GCM_FLIP_PACING: -1 unread, 0 fixed, 1 adaptive */
+static int s_flip_pacing = -1;              /* PS3RECOMP_GCM_FLIP_PACING: -1 unread, 0 fixed, 1 adaptive, 2 unlimited */
 static void gcm_flip_adaptive_poll(void);   /* below */
 static void gcm_ref_reset(void);            /* below */
 /* ponytail: fixed headroom, far above one frame's commands (Simpsons ~10 KB);
@@ -156,9 +157,31 @@ static void gcm_ref_reset(void);            /* below */
 
 int cellGcm_take_flip_pending(void)
 {
+    FLIP_LOCK();
     int v = s_flip_pending;
     s_flip_pending = 0;
+    FLIP_UNLOCK();
     return v;
+}
+
+int cellGcm_begin_flip_present(void)
+{
+    FLIP_LOCK();
+    int v = s_flip_pending;
+    if (v) {
+        s_flip_pending = 0;
+        s_flip_presenting = 1;
+    }
+    FLIP_UNLOCK();
+    return v;
+}
+
+void cellGcm_end_flip_present(void)
+{
+    FLIP_LOCK();
+    s_flip_presenting = 0;
+    FLIP_UNLOCK();
+    if (s_flip_pacing != 0) gcm_flip_adaptive_poll();
 }
 
 /* The flip now names this buffer. The shared draw engine presents on the
@@ -972,28 +995,40 @@ static int gcm_flip_adaptive(void)
 {
     if (s_flip_pacing < 0) {
         const char* e = getenv("PS3RECOMP_GCM_FLIP_PACING");
-        s_flip_pacing = e && !strcmp(e, "adaptive");
-        if (s_flip_pacing)
+        if (e && !strcmp(e, "adaptive")) {
+            s_flip_pacing = 1;
             fprintf(stderr, "[flip pacing] adaptive: an executed flip completes one period after the last\n");
+        } else if (e && (!strcmp(e, "unlimited") || !strcmp(e, "unlocked") ||
+                         !strcmp(e, "off") || !strcmp(e, "none"))) {
+            s_flip_pacing = 2;
+            fprintf(stderr, "[flip pacing] unlimited: an executed flip completes as soon as it is presented\n");
+        } else {
+            s_flip_pacing = 0;
+        }
     }
     return s_flip_pacing;
 }
 static void gcm_flip_adaptive_poll(void)
 {
-    if (!gcm_flip_adaptive()) return;
-    const u64 now = s_flip_clock();
+    const int mode = gcm_flip_adaptive();
+    if (!mode) return;
+    const u64 now = (mode == 1) ? s_flip_clock() : 0;
     FLIP_LOCK();
-    const int due = !s_flip_done_any || now - s_flip_done_ns >= GCM_FLIP_PERIOD_NS;
+    const int due = (mode == 2) ? (!s_flip_pending && !s_flip_presenting)
+                                : (!s_flip_done_any || now - s_flip_done_ns >= GCM_FLIP_PERIOD_NS);
     const int waiting = (s_flip_status == CELL_GCM_FLIP_STATUS_WAITING);
     const int not_due = (!due && waiting);
     const int complete = due && waiting && gcm_flip_executed_take();
     if (complete) {
         s_flip_tick_seq = s_flip_req_seq;
-        if (s_flip_done_any && (now - s_flip_done_ns) < (GCM_FLIP_PERIOD_NS * 2ull))
-            s_flip_done_ns += GCM_FLIP_PERIOD_NS;
-        else
-            s_flip_done_ns = now;
-        s_flip_done_any = 1;
+        s_last_flip_time = ps3_system_time_us();
+        if (mode == 1) {
+            if (s_flip_done_any && (now - s_flip_done_ns) < (GCM_FLIP_PERIOD_NS * 2ull))
+                s_flip_done_ns += GCM_FLIP_PERIOD_NS;
+            else
+                s_flip_done_ns = now;
+            s_flip_done_any = 1;
+        }
     }
     FLIP_UNLOCK();
     if (gcm_perf_on()) {
@@ -1003,7 +1038,8 @@ static void gcm_flip_adaptive_poll(void)
     if (!complete) return;
     GCM_PENDING_SET(2);
     if (++s_flip_adaptive_completions % 600ull == 0)
-        fprintf(stderr, "[flip pacing] adaptive completions=%llu\n", s_flip_adaptive_completions);
+        fprintf(stderr, "[flip pacing] %s completions=%llu\n",
+                mode == 2 ? "unlimited" : "adaptive", s_flip_adaptive_completions);
 }
 
 /* Called by the vblank ticker thread. NO guest code -- advance the vblank count
@@ -2442,12 +2478,60 @@ void cellGcm_put_on_store(void)
  * someone does. */
 void cellGcm_fifo_kick_wait(unsigned ms)
 {
+    extern u8* vm_base;
+    if (!s_park_pass && !s_sema_blocked_pass && !s_report_hold_pass &&
+        (s_flip_pending || (vm_base && vm_read32(GCM_CONTROL_GUEST_ADDR + 0) != s_fifo_getoff))) {
+        return;
+    }
     static int on = -1;
     if (on < 0) { const char* e = getenv("GCM_FIFO_KICK"); on = (e && *e == '0') ? 0 : 1; }
+    static int wait_us_cfg = -1;
+    if (wait_us_cfg < 0) {
+        const char* e = getenv("GCM_KICK_WAIT_US");
+        wait_us_cfg = e ? atoi(e) : 200;
+        if (wait_us_cfg < 0) wait_us_cfg = 0;
+    }
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    static HANDLE s_hires_timer = NULL;
+    static int s_hires_tried = 0;
+    if (!s_hires_tried && wait_us_cfg > 0) {
+        s_hires_tried = 1;
+        s_hires_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    }
+#endif
     const u64 t0 = gcm_perf_on() ? get_timestamp_ns() : 0;
+    const uint64_t w_ft0 = PS3_FT_ON() ? ps3_ft_now() : 0;
     HANDLE ev = on ? (HANDLE)cellGcm_fifo_kick_event() : NULL;
+    uint32_t wake_src = 2u;
+#ifdef _WIN32
+    const unsigned wait_us = (ms > 0 && (unsigned)wait_us_cfg > ms * 1000u) ? (ms * 1000u) : (unsigned)wait_us_cfg;
+    if (ev && s_hires_timer && wait_us > 0 && wait_us < ms * 1000u) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)wait_us * 10LL;
+        SetWaitableTimer(s_hires_timer, &due, 0, NULL, NULL, FALSE);
+        HANDLE hs[2] = { ev, s_hires_timer };
+        DWORD wr = WaitForMultipleObjects(2, hs, FALSE, ms);
+        wake_src = (wr == WAIT_OBJECT_0) ? 0u : 1u;
+    } else if (ev) {
+        DWORD wr = WaitForSingleObject(ev, ms);
+        wake_src = (wr == WAIT_OBJECT_0) ? 0u : 2u;
+    } else {
+        Sleep(ms);
+    }
+#else
     if (ev) WaitForSingleObject(ev, ms);
     else    Sleep(ms);
+#endif
+    if (w_ft0) {
+        const uint64_t w_ft1 = ps3_ft_now();
+        if (w_ft1 - w_ft0 >= ps3_ft_min_ns()) {
+            const uint32_t wflags = (s_park_pass ? 1u : 0u) | (s_sema_blocked_pass ? 2u : 0u);
+            ps3_ft_span(PS3_FT_RSX_WAIT_GUEST, 0, (ms & 0xFFFFu) | (wake_src << 16), wflags, w_ft0, w_ft1);
+        }
+    }
     if (t0) __atomic_fetch_add(&s_gprof_wait_ns, get_timestamp_ns() - t0, __ATOMIC_RELAXED);
 }
 
@@ -2601,8 +2685,10 @@ void cellGcm_rsx_process_fifo(void)
     ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
     if (ft_t0) {
         const uint64_t t1 = ps3_ft_now();
-        if (t1 - ft_t0 >= ps3_ft_min_ns())
-            ps3_ft_span(PS3_FT_DRAIN, 0, s_ft_sema_t0 ? 1u : 0u, 0, ft_t0, t1);
+        if (t1 - ft_t0 >= ps3_ft_min_ns()) {
+            const uint32_t dflags = (s_ft_sema_t0 ? 1u : 0u) | (s_park_pass ? 2u : 0u) | (s_report_hold_pass ? 4u : 0u);
+            ps3_ft_span(PS3_FT_DRAIN, 0, dflags, 0, ft_t0, t1);
+        }
     }
     if (s_flip_pacing != 0) gcm_flip_adaptive_poll();
     if (gprof_t0) {
@@ -3020,11 +3106,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 /* Queued by _cellGcmSetFlipCommand, which already did the
                  * guest-visible half of the request. */
                 gcm_set_current_display_buffer(w & 7u);
+                FLIP_LOCK();
                 s_flip_pending = 1;
                 s_flip_request_count++;
                 /* Not past `queued`: a resync may already have written off
                  * this flip. */
                 if (s_fifo_flips_reached != s_fifo_flips_queued) s_fifo_flips_reached++;
+                FLIP_UNLOCK();
             } else {
                 cellGcmSetFlipCommand(w & 0xFFu);
             }
@@ -3703,6 +3791,7 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
          * word at `current` before the jump lands there. */
         atomic_thread_fence(memory_order_release);
         vm_write32(GCM_CONTROL_GUEST_ADDR + 0, io_begin);        /* put = begin */
+        gcm_walker_wake();
     }
 
     /* Wait (bounded ~2s) for the walker to consume the tail + take the jump so
@@ -3887,22 +3976,27 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
 
     /* in_fifo: the flip sits in the command stream as a GCM_FLIP_MARKER, and
      * the drain does this half when it reaches it (see the 0xFEAD case). */
-    if (!in_fifo) {
-        gcm_set_current_display_buffer(bufferId);
-        s_flip_pending = 1;   /* ticker: present BEFORE the next drain */
-        s_flip_request_count++;
-    }
+    if (!in_fifo) gcm_set_current_display_buffer(bufferId);
     /* Flip requested but not yet shown: a subsequent cellGcmSetWaitFlip blocks
      * until the present thread's cellGcmTickFlip marks it done (vsync). */
     FLIP_LOCK();
-    if (!in_fifo) s_flip_direct_pending = 1;
+    if (!in_fifo) {
+        s_flip_direct_pending = 1;
+        s_flip_pending = 1;   /* ticker: present BEFORE the next drain */
+        s_flip_request_count++;
+    }
     s_flip_status = CELL_GCM_FLIP_STATUS_WAITING;
     s_flip_req_seq++;
     FLIP_UNLOCK();
+    if (!in_fifo) gcm_walker_wake();
     /* cellGcmGetLastFlipTime is stamped where the flip completes (the vblank
      * that shows it: the ticker paths above), not here at the request. */
-    if (PS3_FT_ON()) { const uint64_t t = ps3_ft_now();
-                       ps3_ft_span(PS3_FT_FLIP_REQ, 0, bufferId, (uint32_t)in_fifo, t, t); }
+    if (PS3_FT_ON()) {
+        extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;
+        const uint32_t ft_tid = g_active_ctx ? (uint32_t)g_active_ctx->thread_id : 0u;
+        const uint64_t t = ps3_ft_now();
+        ps3_ft_span(PS3_FT_FLIP_REQ, ft_tid, bufferId, (uint32_t)in_fifo, t, t);
+    }
 
     /* Invoke via OPD resolution, not a raw call into guest code.
      *
