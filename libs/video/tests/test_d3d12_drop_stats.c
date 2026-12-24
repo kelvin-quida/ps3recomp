@@ -17,7 +17,15 @@ u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); retu
 unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
 int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
 u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
-u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; (void)offset; no_guest("located offset"); return 0; }
+static int s_test_resolve_override = 0;
+static u32 s_test_resolve_ea = 0;
+u32 cellGcmResolveLocated(int location, u32 offset)
+{
+    (void)location;
+    if (s_test_resolve_override) return s_test_resolve_ea + offset;
+    no_guest("located offset");
+    return 0;
+}
 u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
 void cellGcmWriteRenderTargetRow(u32 ea, const u8* row, u32 bytes)
 {
@@ -69,6 +77,43 @@ static int failures, checks;
 
 int main(void)
 {
+    D3D12DrawRecord display = {0};
+    display.vertex_count = 4;
+    display.vp_w = 1280;
+    display.vp_h = 720;
+    display.tex[0].loc = 1;
+    display.tex[0].fmt = 0xA5;
+    display.tex[0].w = 2560;
+    display.tex[0].h = 720;
+    CHECK(is_display_resolve(&display, 0), "double-width loading screen resolve");
+    CHECK(!is_display_resolve(&display, 1), "ignore secondary samplers");
+    display.rt_off = 0x1110000;
+    CHECK(!is_display_resolve(&display, 0), "do not intercept offscreen draws");
+    display.rt_off = 0;
+    display.tex[0].loc = 2;
+    CHECK(!is_display_resolve(&display, 0), "do not intercept main memory");
+    display.tex[0].loc = 1;
+    display.tex[0].w = 1280;
+    CHECK(!is_display_resolve(&display, 0), "do not intercept ordinary textures");
+
+    D3D12DrawRecord slide = {0};
+    slide.rt_off = 0x1110000u;
+    slide.fp_addr = 0x1181u;
+    slide.vertex_count = 6;
+    slide.blend = 1;
+    slide.tex[0].loc = 1;
+    slide.tex[0].raw = 0x2290000u;
+    slide.tex[0].fmt = 0x86;
+    slide.tex[0].w = 1024;
+    slide.tex[0].h = 512;
+    CHECK(mlb_license_slide(&slide, 0), "license slide after skipping the movie");
+    CHECK(!mlb_license_slide(&slide, 1), "secondary sampler still tracks uploads");
+    slide.fp_addr = 0x1201u;
+    CHECK(!mlb_license_slide(&slide, 0), "other shaders may reuse slide memory");
+    slide.fp_addr = 0x1181u;
+    slide.tex[0].raw = 0x58A6500u;
+    CHECK(!mlb_license_slide(&slide, 0), "next UI image remains dynamic");
+
     /* A linear 256x256 team mask changes in the center of a row whose first
      * bytes and the texture's tail are unchanged. No SPU DMA touched it. */
     enum { mask_width = 256, mask_bytes = mask_width * mask_width, mask_ea = 128 };
@@ -103,6 +148,39 @@ int main(void)
     CHECK(s_d3d12_stats.drop[D3D12_DROP_NO_VP_RESOURCES] == 1, "indexed draw without VP resources is counted");
     CHECK(s_d3d12_stats.calls == 5, "every call is counted once");
     s_d3d.pipeline_ready = 0; s_d3d.vb_mapped = NULL;
+
+    /* GPU Edge host ring wraparound invalidates stale slots even when gen matches,
+     * and sentinel draws must never fall through to raw index decoding. */
+    {
+        static EdgeHostSlot eg_slot_fix;
+        eg_slot_fix.gen = 77u;
+        eg_slot_fix.raw_seq_start = 100u;
+        s_eg_raw_written = 100u + (u64)EDGE_HOST_RAW_BYTES;
+        CHECK(edge_slot_raw_valid(&eg_slot_fix, 77u), "edge ring slot still valid right at capacity");
+        s_eg_raw_written = 100u + (u64)EDGE_HOST_RAW_BYTES + 1u;
+        CHECK(!edge_slot_raw_valid(&eg_slot_fix, 77u), "edge ring wraparound invalidates slot despite matching gen");
+        s_eg_raw_written = 0u;
+
+        static u8 eg_guest[256];
+        memset(eg_guest, 0, sizeof(eg_guest));
+        EdgeGpuSentinel sen = { EDGE_GPU_MAGIC, 0u, 99u, 64u, 0u };
+        memcpy(eg_guest + 64u, &sen, sizeof(sen));
+        vm_base = eg_guest;
+        ppu_vm_size = sizeof(eg_guest);
+        s_test_resolve_override = 1;
+        s_test_resolve_ea = 0u;
+        rsx_state st_sen = {0};
+        st_sen.index_array_dma = 0u;
+        st_sen.index_array_offset = 64u;
+        CHECK(edge_try_draw_indexed(&st_sen, -1, 0xFFFFu, 0u, 3u) == 1,
+              "sentinel draw is consumed even when edge_gpu/vs_idx unavailable");
+        st_sen.index_array_offset = 0u;
+        CHECK(edge_try_draw_indexed(&st_sen, -1, 0xFFFFu, 0u, 3u) == 0,
+              "non-sentinel index buffer passes through normally");
+        s_test_resolve_override = 0;
+        vm_base = NULL;
+        ppu_vm_size = 0;
+    }
 
     /* The report: the driver checks stdout for the line (or its absence). */
     s_d3d12_stats.flips = 1;
