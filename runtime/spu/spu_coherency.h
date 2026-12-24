@@ -104,6 +104,13 @@ void spu_coh_watch_remove(spu_coh_watch* watch);
  * this at zero is a coherence miss; nonzero moves the question downstream. */
 extern unsigned long g_spu_lr_raise;
 
+/* PERF=1-only SPU DMA counters (zero overhead when PERF=0). */
+extern int g_spu_dma_perf_on;
+void spu_dma_gprof_note(int is_put, uint32_t bytes, int is_list);
+void spu_dma_gprof_take(unsigned long long* gets, unsigned long long* get_bytes,
+                        unsigned long long* puts, unsigned long long* put_bytes,
+                        unsigned long long* lists);
+
 #ifdef __cplusplus
 }
 #endif

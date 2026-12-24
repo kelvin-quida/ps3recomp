@@ -37,6 +37,12 @@ extern "C" {
 #include <windows.h>   /* SwitchToThread */
 static volatile long g_lockline = 0;
 static int s_llar_perf = -1;
+int g_spu_dma_perf_on = 0;
+static unsigned long long s_dma_gets = 0;
+static unsigned long long s_dma_get_bytes = 0;
+static unsigned long long s_dma_puts = 0;
+static unsigned long long s_dma_put_bytes = 0;
+static unsigned long long s_dma_lists = 0;
 static unsigned long long s_llar_calls = 0;
 static unsigned long long s_llar_cont = 0;
 static unsigned long long s_llar_sleeps = 0;
@@ -55,7 +61,7 @@ static unsigned long long s_llar_wait_qpc = 0;
 void spu_lockline_lock(void)
 {
     static int s_sleep = -1;
-    if (s_llar_perf < 0) { const char* e = getenv("PERF"); s_llar_perf = (e && atoi(e) != 0) ? 1 : 0; }
+    if (s_llar_perf < 0) { const char* e = getenv("PERF"); s_llar_perf = (e && atoi(e) != 0) ? 1 : 0; g_spu_dma_perf_on = s_llar_perf; }
     if (!s_llar_perf) {
         unsigned spins = 0, rounds = 0;
         while (_InterlockedExchange(&g_lockline, 1)) {
@@ -560,6 +566,33 @@ void spu_coh_notify_write(uint32_t ea)
             spu_ch_wake(c);
         }
     }
+}
+
+void spu_dma_gprof_note(int is_put, uint32_t bytes, int is_list)
+{
+    if (is_list) {
+        __atomic_fetch_add(&s_dma_lists, 1ull, __ATOMIC_RELAXED);
+        return;
+    }
+    if (is_put) {
+        __atomic_fetch_add(&s_dma_puts, 1ull, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s_dma_put_bytes, (unsigned long long)bytes, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&s_dma_gets, 1ull, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s_dma_get_bytes, (unsigned long long)bytes, __ATOMIC_RELAXED);
+    }
+}
+
+void spu_dma_gprof_take(unsigned long long* gets, unsigned long long* get_bytes,
+                        unsigned long long* puts, unsigned long long* put_bytes,
+                        unsigned long long* lists)
+{
+    if (s_llar_perf < 0) { const char* e = getenv("PERF"); s_llar_perf = (e && atoi(e) != 0) ? 1 : 0; g_spu_dma_perf_on = s_llar_perf; }
+    if (gets)      *gets      = __atomic_exchange_n(&s_dma_gets, 0ull, __ATOMIC_RELAXED);
+    if (get_bytes) *get_bytes = __atomic_exchange_n(&s_dma_get_bytes, 0ull, __ATOMIC_RELAXED);
+    if (puts)      *puts      = __atomic_exchange_n(&s_dma_puts, 0ull, __ATOMIC_RELAXED);
+    if (put_bytes) *put_bytes = __atomic_exchange_n(&s_dma_put_bytes, 0ull, __ATOMIC_RELAXED);
+    if (lists)     *lists     = __atomic_exchange_n(&s_dma_lists, 0ull, __ATOMIC_RELAXED);
 }
 
 #ifdef __cplusplus

@@ -17,6 +17,7 @@
 #include "spurs_taskset.h"  /* REAL BE CellSpursTaskset layout builders (fork Option-B) */
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base (guest mem) */
 #include "ps3emu/ps3_tprof.h"    /* PS3_TPROF: in-process samples of the SPU workers */
+#include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE: SPU worker spans for critical path */
 #include <stdio.h>
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
 #include <string.h>
@@ -2167,10 +2168,18 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
         extern void spu_edge_probe_pm_begin(int pm_image_id);
         extern void spu_edge_probe_pm_end(void);
         if (s_spurs_perf > 0) QueryPerformanceCounter(&spu_t0);
+        const uint64_t spu_ft0 = PS3_FT_ON() ? ps3_ft_now() : 0;
         if (__builtin_expect(g_spu_edge_probe_enabled, 0)) spu_edge_probe_pm_begin(slot->image_id);
         spu_run_policy_module(slot->fn, slot->image_id, slot->pm, slot->pm_size,
                               slot->data, slot->wid, slot->ea, slot->spu_num);
         if (__builtin_expect(g_spu_edge_probe_enabled, 0)) spu_edge_probe_pm_end();
+        if (spu_ft0) {
+            const uint64_t spu_ft1 = ps3_ft_now();
+            if (spu_ft1 - spu_ft0 >= ps3_ft_min_ns())
+                ps3_ft_span(PS3_FT_SPU_BUSY, (uint32_t)slot->spu_num,
+                            (uint32_t)slot->image_id, (uint32_t)slot->wid,
+                            spu_ft0, spu_ft1);
+        }
         if (s_spurs_perf > 0) {
             QueryPerformanceCounter(&spu_t1);
             __atomic_fetch_add(&s_spurs_busy_qpc, (unsigned long long)(spu_t1.QuadPart - spu_t0.QuadPart), __ATOMIC_RELAXED);

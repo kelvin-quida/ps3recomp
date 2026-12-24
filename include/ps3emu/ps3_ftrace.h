@@ -58,6 +58,10 @@ enum ps3_ft_kind {
                               * complete; who = render passes, a = depth resolves | colour copies << 16,
                               * b = 1 present / 0 flush */
     PS3_FT_HLE         = 15, /* who = PPU tid, a = NID, b = guest lr: an HLE import call */
+    PS3_FT_RSX_WAIT_GUEST = 16, /* who = 0, a = ms_arg, b = flags (bit0=JTS park, bit1=sema) */
+    PS3_FT_RT_WAIT_RSX    = 18, /* who = 0, a = 0, b = 0: render thread sleeping on s_rt_cv_work */
+    PS3_FT_RSX_WAIT_RT    = 19, /* who = 0, a = 0, b = 0: RSX walker blocked in d3d12_rt_wait_idle */
+    PS3_FT_GPU_SUBMIT     = 20, /* who = parity, a = ts_slot, b = present: instant at ExecuteCommandLists */
 };
 
 /* selectany (a COMDAT "any": one definition kept, every object sees the same
