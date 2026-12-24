@@ -496,9 +496,13 @@ typedef struct {
     int depth_bias;         /* polygon offset depth bias (PSO key) */
     u32 slope_bias_bits;    /* polygon offset slope bias bit pattern (PSO key) */
     u8  gpu_fetch;          /* 1 = VS reads gf_raw(t20) + gf_desc(b2), empty InputLayout */
+    volatile u8 compiling;  /* 1 = async worker compiling/loading PSO */
+    volatile u8 failed;     /* 1 = async compile failed; do not re-enqueue */
     u64 last_frame;
     ID3D12PipelineState* pso;
 } VPFPEntry;
+
+#define PSO_ASYNC_PENDING ((ID3D12PipelineState*)(uintptr_t)1)
 /* Guest-FP PSO cache. 16 entries thrashed badly: this title needs far more
  * distinct (fp, vs, blend, rt, cmask, ucode-hash) combinations than that in a
  * single frame, so the FIFO evicted entries that were needed again immediately
@@ -3640,7 +3644,7 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
                 fprintf(mf, "op%03u DRAW  rt=0x%08X mrt=0x%X/0x%X/0x%X ds=0x%08X nc=%d pso=%s cull=0x%X zs=0x%llX db=%d sb=%.4g rtfmt=0x%X vp=%u,%u,%ux%u sc=%u,%u,%ux%u vps=(%.1f,%.1f,%.3f) vpo=(%.1f,%.1f,%.3f) fp=0x%08X vs=%d "
                             "n=%u cmask=%X blend=%d bk=0x%X t0=0x%08X t1=0x%08X t2=0x%08X t3=0x%08X\n",
                         d, r->rt_off, r->rt_mrt[0], r->rt_mrt[1], r->rt_mrt[2], r->zeta_off,
-                        r->no_color, r->pso ? "fp" : "FB", r->cull, (unsigned long long)r->zs_key,
+                        r->no_color, r->pso == PSO_ASYNC_PENDING ? "pend" : (r->pso ? "fp" : "FB"), r->cull, (unsigned long long)r->zs_key,
                         r->depth_bias, r->slope_bias, r->rt_fmt,
                         r->vp_x, r->vp_y, r->vp_w, r->vp_h,
                         r->sc_x, r->sc_y, r->sc_w, r->sc_h,
@@ -4562,6 +4566,274 @@ static const FpMetaEntry* fp_meta_get(u32 fp_addr)
 #define PSO_HINT_SIZE 4096u
 static u16 s_pso_hint[PSO_HINT_SIZE];   /* index+1 into s_d3d.vp_fp[] */
 
+#define PSO_ASYNC_WORKERS 4
+#define PSO_ASYNC_CAP     512u
+#define PSO_WARM_LOAD_BUDGET_PER_FRAME 6u
+
+typedef struct {
+    int slot;
+    int gpu_fetch;
+    u32 fp_addr;
+    u32 uhash;
+    int vs_idx;
+    char* hlsl;
+    ID3DBlob* vsb;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
+} PsoAsyncJob;
+
+static CRITICAL_SECTION   s_pso_q_cs;
+static CONDITION_VARIABLE s_pso_q_cv;
+static CONDITION_VARIABLE s_pso_done_cv;
+static PsoAsyncJob        s_pso_q[PSO_ASYNC_CAP];
+static u32                s_pso_q_head = 0;
+static u32                s_pso_q_tail = 0;
+static u32                s_pso_q_count = 0;
+static HANDLE             s_pso_workers[PSO_ASYNC_WORKERS];
+static volatile LONG      s_pso_pool_started = 0;
+static volatile LONG      s_pso_pool_stop = 0;
+static HANDLE             s_cache_flush_thread = NULL;
+static HANDLE             s_cache_flush_evt = NULL;
+static volatile LONG      s_cache_flush_stop = 0;
+static u32                s_frame_sync_pso_loads = 0;
+
+static int pso_async_enabled(void)
+{
+    static int s_on = -1;
+    if (s_on < 0) {
+        const char* e = getenv("PS3RECOMP_ASYNC_PSO");
+        s_on = (e && *e && atoi(e) == 0) ? 0 : 1;
+    }
+    return s_on;
+}
+
+static void pso_fill_input_layout(D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd,
+                                  D3D12_INPUT_ELEMENT_DESC il[16], int gpu_fetch)
+{
+    if (gpu_fetch) {
+        pd->InputLayout.pInputElementDescs = NULL;
+        pd->InputLayout.NumElements = 0;
+    } else {
+        for (int _i = 0; _i < 16; _i++) {
+            il[_i].SemanticName = "ATTR";
+            il[_i].SemanticIndex = _i;
+            il[_i].Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            il[_i].InputSlot = 0;
+            il[_i].AlignedByteOffset = (UINT)(_i * 16);
+            il[_i].InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
+            il[_i].InstanceDataStepRate = 0;
+        }
+        pd->InputLayout.pInputElementDescs = il;
+        pd->InputLayout.NumElements = 16;
+    }
+}
+
+static DWORD WINAPI pso_async_worker(LPVOID arg)
+{
+    (void)arg;
+    for (;;) {
+        EnterCriticalSection(&s_pso_q_cs);
+        while (s_pso_q_count == 0 && !__atomic_load_n(&s_pso_pool_stop, __ATOMIC_ACQUIRE))
+            SleepConditionVariableCS(&s_pso_q_cv, &s_pso_q_cs, INFINITE);
+        if (s_pso_q_count == 0 && __atomic_load_n(&s_pso_pool_stop, __ATOMIC_ACQUIRE)) {
+            LeaveCriticalSection(&s_pso_q_cs);
+            break;
+        }
+        PsoAsyncJob job = s_pso_q[s_pso_q_head];
+        memset(&s_pso_q[s_pso_q_head], 0, sizeof(job));
+        s_pso_q_head = (s_pso_q_head + 1u) % PSO_ASYNC_CAP;
+        s_pso_q_count--;
+        LeaveCriticalSection(&s_pso_q_cs);
+
+        ID3DBlob* pb = NULL;
+        ID3DBlob* err = NULL;
+        ID3D12PipelineState* pso = NULL;
+        HRESULT hr = E_FAIL;
+        if (job.hlsl && job.vsb && s_d3d.device &&
+            !__atomic_load_n(&s_pso_pool_stop, __ATOMIC_ACQUIRE)) {
+            hr = rsx_compile_guest_shader(job.hlsl, "guest_fp", "ps_5_0", &pb, &err);
+            if (err) err->lpVtbl->Release(err);
+            if (SUCCEEDED(hr) && pb) {
+                D3D12_INPUT_ELEMENT_DESC il[16];
+                job.pd.VS.pShaderBytecode = job.vsb->lpVtbl->GetBufferPointer(job.vsb);
+                job.pd.VS.BytecodeLength  = job.vsb->lpVtbl->GetBufferSize(job.vsb);
+                job.pd.PS.pShaderBytecode = pb->lpVtbl->GetBufferPointer(pb);
+                job.pd.PS.BytecodeLength  = pb->lpVtbl->GetBufferSize(pb);
+                pso_fill_input_layout(&job.pd, il, job.gpu_fetch);
+                hr = rsx_pso_cache_create_graphics(s_d3d.device, &job.pd, &pso);
+                if (SUCCEEDED(hr) && pso) {
+                    rdoc_name((ID3D12Object*)pso, "pso fp 0x%08X ucode %08X vs %d",
+                              job.fp_addr, job.uhash, job.vs_idx);
+                } else {
+                    pso = NULL;
+                }
+            }
+        }
+        if (pb) pb->lpVtbl->Release(pb);
+        if (job.vsb) job.vsb->lpVtbl->Release(job.vsb);
+        free(job.hlsl);
+
+        EnterCriticalSection(&s_pso_q_cs);
+        if (job.slot >= 0 && job.slot < VP_FP_CACHE) {
+            VPFPEntry* e = &s_d3d.vp_fp[job.slot];
+            if (pso) {
+                __atomic_store_n(&e->pso, pso, __ATOMIC_RELEASE);
+                __atomic_store_n(&e->failed, 0, __ATOMIC_RELEASE);
+            } else {
+                __atomic_store_n(&e->pso, NULL, __ATOMIC_RELEASE);
+                __atomic_store_n(&e->failed, 1, __ATOMIC_RELEASE);
+            }
+            __atomic_store_n(&e->compiling, 0, __ATOMIC_RELEASE);
+        }
+        WakeAllConditionVariable(&s_pso_done_cv);
+        LeaveCriticalSection(&s_pso_q_cs);
+    }
+    return 0;
+}
+
+static DWORD WINAPI cache_flush_worker(LPVOID arg)
+{
+    (void)arg;
+    while (!__atomic_load_n(&s_cache_flush_stop, __ATOMIC_ACQUIRE)) {
+        if (WaitForSingleObject(s_cache_flush_evt, INFINITE) != WAIT_OBJECT_0)
+            continue;
+        if (__atomic_load_n(&s_cache_flush_stop, __ATOMIC_ACQUIRE))
+            break;
+        rsx_dxbc_maybe_flush();
+        rsx_pso_cache_maybe_flush();
+    }
+    return 0;
+}
+
+static void d3d12_async_pso_start(void)
+{
+    if (!s_d3d.device) return;
+    if (InterlockedCompareExchange(&s_pso_pool_started, 1, 0) != 0) return;
+    InitializeCriticalSection(&s_pso_q_cs);
+    InitializeConditionVariable(&s_pso_q_cv);
+    InitializeConditionVariable(&s_pso_done_cv);
+    s_pso_q_head = s_pso_q_tail = s_pso_q_count = 0;
+    __atomic_store_n(&s_pso_pool_stop, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_cache_flush_stop, 0, __ATOMIC_RELEASE);
+
+    if (pso_async_enabled()) {
+        for (int i = 0; i < PSO_ASYNC_WORKERS; i++) {
+            s_pso_workers[i] = CreateThread(NULL, 2u * 1024u * 1024u, pso_async_worker, NULL, 0, NULL);
+            if (s_pso_workers[i])
+                SetThreadPriority(s_pso_workers[i], THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+    s_cache_flush_evt = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (s_cache_flush_evt) {
+        s_cache_flush_thread = CreateThread(NULL, 1024u * 1024u, cache_flush_worker, NULL, 0, NULL);
+        if (s_cache_flush_thread)
+            SetThreadPriority(s_cache_flush_thread, THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+static void d3d12_request_cache_flush(void)
+{
+    if (s_cache_flush_evt)
+        SetEvent(s_cache_flush_evt);
+    else if (s_d3d.device) {
+        rsx_dxbc_maybe_flush();
+        rsx_pso_cache_maybe_flush();
+    }
+}
+
+static void d3d12_async_pso_shutdown(void)
+{
+    if (InterlockedCompareExchange(&s_pso_pool_started, 0, 0) == 0) return;
+    __atomic_store_n(&s_pso_pool_stop, 1, __ATOMIC_RELEASE);
+    EnterCriticalSection(&s_pso_q_cs);
+    WakeAllConditionVariable(&s_pso_q_cv);
+    WakeAllConditionVariable(&s_pso_done_cv);
+    LeaveCriticalSection(&s_pso_q_cs);
+
+    for (int i = 0; i < PSO_ASYNC_WORKERS; i++) {
+        if (s_pso_workers[i]) {
+            WaitForSingleObject(s_pso_workers[i], INFINITE);
+            CloseHandle(s_pso_workers[i]);
+            s_pso_workers[i] = NULL;
+        }
+    }
+
+    EnterCriticalSection(&s_pso_q_cs);
+    while (s_pso_q_count > 0) {
+        PsoAsyncJob job = s_pso_q[s_pso_q_head];
+        memset(&s_pso_q[s_pso_q_head], 0, sizeof(job));
+        s_pso_q_head = (s_pso_q_head + 1u) % PSO_ASYNC_CAP;
+        s_pso_q_count--;
+        if (job.vsb) job.vsb->lpVtbl->Release(job.vsb);
+        free(job.hlsl);
+        if (job.slot >= 0 && job.slot < VP_FP_CACHE)
+            __atomic_store_n(&s_d3d.vp_fp[job.slot].compiling, 0, __ATOMIC_RELEASE);
+    }
+    WakeAllConditionVariable(&s_pso_done_cv);
+    LeaveCriticalSection(&s_pso_q_cs);
+
+    if (s_cache_flush_thread) {
+        __atomic_store_n(&s_cache_flush_stop, 1, __ATOMIC_RELEASE);
+        if (s_cache_flush_evt) SetEvent(s_cache_flush_evt);
+        WaitForSingleObject(s_cache_flush_thread, INFINITE);
+        CloseHandle(s_cache_flush_thread);
+        s_cache_flush_thread = NULL;
+    }
+    if (s_cache_flush_evt) {
+        CloseHandle(s_cache_flush_evt);
+        s_cache_flush_evt = NULL;
+    }
+    DeleteCriticalSection(&s_pso_q_cs);
+    InterlockedExchange(&s_pso_pool_started, 0);
+}
+
+static int vp_fp_alloc_slot(void)
+{
+    if (s_d3d.vp_fp_n < VP_FP_CACHE)
+        return s_d3d.vp_fp_n++;
+
+    int ev = -1;
+    u64 oldest = ~(u64)0;
+    for (int i = 0; i < VP_FP_CACHE; i++) {
+        if (__atomic_load_n(&s_d3d.vp_fp[i].compiling, __ATOMIC_ACQUIRE)) continue;
+        if (s_d3d.vp_fp[i].last_frame == s_d3d.frame_count) continue;
+        if (ev < 0 || s_d3d.vp_fp[i].last_frame < oldest) {
+            oldest = s_d3d.vp_fp[i].last_frame;
+            ev = i;
+        }
+    }
+    if (ev < 0) {
+        for (int i = 0; i < VP_FP_CACHE; i++) {
+            if (__atomic_load_n(&s_d3d.vp_fp[i].compiling, __ATOMIC_ACQUIRE)) continue;
+            if (ev < 0 || s_d3d.vp_fp[i].last_frame < oldest) {
+                oldest = s_d3d.vp_fp[i].last_frame;
+                ev = i;
+            }
+        }
+    }
+    if (ev < 0) return -1;
+    d3d12_defer_release_pso(s_d3d.vp_fp[ev].pso);
+    memset(&s_d3d.vp_fp[ev], 0, sizeof(s_d3d.vp_fp[ev]));
+    memset(s_pso_hint, 0, sizeof s_pso_hint);
+    return ev;
+}
+
+static ID3D12PipelineState* vp_fp_resolve_entry(VPFPEntry* e, int allow_async)
+{
+    e->last_frame = s_d3d.frame_count;
+    if (__atomic_load_n(&e->compiling, __ATOMIC_ACQUIRE)) {
+        if (allow_async) return PSO_ASYNC_PENDING;
+        if (InterlockedCompareExchange(&s_pso_pool_started, 0, 0) != 0) {
+            EnterCriticalSection(&s_pso_q_cs);
+            while (__atomic_load_n(&e->compiling, __ATOMIC_ACQUIRE))
+                SleepConditionVariableCS(&s_pso_done_cv, &s_pso_q_cs, INFINITE);
+            LeaveCriticalSection(&s_pso_q_cs);
+        }
+    }
+    if (__atomic_load_n(&e->failed, __ATOMIC_ACQUIRE))
+        return NULL;
+    return __atomic_load_n(&e->pso, __ATOMIC_ACQUIRE);
+}
+
 static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
                                           DXGI_FORMAT rtfmt, u32 ctrl, u32 cmask, u32 cull,
                                           u32 cube_mask, u32 unnorm_mask, const u32 unnorm_dim[16][3], u64 zs,
@@ -4569,7 +4841,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
                                           const rsx_fp_shadow_desc shadow_in[16],
                                           u32 srgb_out, u32 alpha_func,
                                           int depth_bias, float slope_bias, int gpu_fetch,
-                                          const FpMetaEntry* meta_opt)
+                                          const FpMetaEntry* meta_opt, int allow_async)
 {
     if (nrt < 0) nrt = 0; if (nrt > 4) nrt = 4;   /* 0: a depth-only pass */
     if (rtfmt == 0) rtfmt = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -4659,7 +4931,9 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
         u32 hi = s_pso_hint[pso_hk];
         if (hi > 0 && (int)(hi - 1u) < s_d3d.vp_fp_n) {
             VPFPEntry* e = &s_d3d.vp_fp[hi - 1u];
-            if (e->pso && e->ucode_hash == uhash && e->vs_idx == vs_idx && e->vs_hash == vs_hash &&
+            if ((e->pso || __atomic_load_n(&e->compiling, __ATOMIC_ACQUIRE) ||
+                 __atomic_load_n(&e->failed, __ATOMIC_ACQUIRE)) &&
+                e->ucode_hash == uhash && e->vs_idx == vs_idx && e->vs_hash == vs_hash &&
                 (vs_idx >= 0 || e->gen == s_d3d.vp_gen) &&
                 e->gpu_fetch == (u8)(gpu_fetch ? 1u : 0u) &&
                 e->blend == blend && e->nrt == nrt && e->rtfmt == (u32)rtfmt &&
@@ -4672,13 +4946,15 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
                 memcmp(e->expand_masks, expand_masks, 16) == 0 &&
                 memcmp(e->shadow, shadow, sizeof shadow) == 0 &&
                 (!unnorm_mask || memcmp(e->unnorm_dim, unnorm_dim, sizeof(e->unnorm_dim)) == 0)) {
-                e->last_frame = s_d3d.frame_count;
-                return e->pso;
+                return vp_fp_resolve_entry(e, allow_async);
             }
         }
     }
     for (int i = 0; i < s_d3d.vp_fp_n; i++)
-        if (!s_d3d.vp_fp[i].pso || s_d3d.vp_fp[i].ucode_hash != uhash) continue;   /* cheap reject first */
+        if ((!s_d3d.vp_fp[i].pso &&
+             !__atomic_load_n(&s_d3d.vp_fp[i].compiling, __ATOMIC_ACQUIRE) &&
+             !__atomic_load_n(&s_d3d.vp_fp[i].failed, __ATOMIC_ACQUIRE)) ||
+            s_d3d.vp_fp[i].ucode_hash != uhash) continue;   /* cheap reject first */
         else if (s_d3d.vp_fp[i].vs_idx == vs_idx &&
             s_d3d.vp_fp[i].vs_hash == vs_hash &&
             (vs_idx >= 0 || s_d3d.vp_fp[i].gen == s_d3d.vp_gen) &&
@@ -4697,9 +4973,8 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             memcmp(s_d3d.vp_fp[i].shadow, shadow, sizeof shadow) == 0 &&
             s_d3d.vp_fp[i].unnorm_mask == unnorm_mask &&
             (!unnorm_mask || memcmp(s_d3d.vp_fp[i].unnorm_dim, unnorm_dim, sizeof(s_d3d.vp_fp[i].unnorm_dim)) == 0)) {
-            s_d3d.vp_fp[i].last_frame = s_d3d.frame_count;
             s_pso_hint[pso_hk] = (u16)(i + 1);
-            return s_d3d.vp_fp[i].pso;
+            return vp_fp_resolve_entry(&s_d3d.vp_fp[i], allow_async);
         }
     s_perf_pso_miss++;      /* falls through to a full decompile + D3DCompile */
     /* PSOMISSDBG=1: on a miss, name the key field that differs from an existing
@@ -5017,52 +5292,15 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
         char* rp = strstr(hlsl, "return r[0];");
         if (rp) memcpy(rp, "return float4(1,0,1,1)", 23);
     }
-    ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
-    const double _tfpdx0 = perf_on() ? perf_now() : 0.0;
-    HRESULT hr = rsx_compile_guest_shader(hlsl, "guest_fp", "ps_5_0", &pb, &e);
-    if (_tfpdx0 > 0.0) { s_perf_dxbc_s += perf_now() - _tfpdx0; s_perf_dxbc_n++; }
-    if (FAILED(hr) || !pb) {
-        static int _e2=0; if (PS3_LOG_FIRST(_e2, 16))
-            printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr,
-                   e ? (const char*)e->lpVtbl->GetBufferPointer(e) : "?");
-        if (e) e->lpVtbl->Release(e);
-        if (pb) pb->lpVtbl->Release(pb);
-        goto cache_store;
-    }
-    if (e) e->lpVtbl->Release(e);
-
-    D3D12_INPUT_ELEMENT_DESC il[16];
-    for (int _i = 0; _i < 16; _i++) {
-        il[_i].SemanticName = "ATTR"; il[_i].SemanticIndex = _i;
-        il[_i].Format = DXGI_FORMAT_R32G32B32A32_FLOAT; il[_i].InputSlot = 0;
-        il[_i].AlignedByteOffset = (UINT)(_i * 16);
-        il[_i].InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
-        il[_i].InstanceDataStepRate = 0;
-    }
+    /* Build the scalar/descriptor fields of the graphics PSO once so warm
+     * try-load, async worker enqueue, and sync fallback all share identical state. */
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
     pd.pRootSignature = s_d3d.vp_root_sig;
-    pd.VS.pShaderBytecode = vsb->lpVtbl->GetBufferPointer(vsb);
-    pd.VS.BytecodeLength  = vsb->lpVtbl->GetBufferSize(vsb);
-    pd.PS.pShaderBytecode = pb->lpVtbl->GetBufferPointer(pb);
-    pd.PS.BytecodeLength  = pb->lpVtbl->GetBufferSize(pb);
-    if (gpu_fetch) {
-        pd.InputLayout.pInputElementDescs = NULL;
-        pd.InputLayout.NumElements = 0;
-    } else {
-        pd.InputLayout.pInputElementDescs = il;
-        pd.InputLayout.NumElements = 16;
-    }
     pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-    /* Guest face culling. CULL_OFF=1 forces double-sided, the old
-     * unconditional behaviour -- geometry that vanishes under culling is a
-     * winding/front-face problem, not a missing draw. */
     { static int _co = -1; if (_co < 0) _co = getenv("CULL_OFF") ? 1 : 0;
       pd.RasterizerState.CullMode = (!_co && (cull & 1u))
           ? ((cull & 2u) ? D3D12_CULL_MODE_FRONT : D3D12_CULL_MODE_BACK)
           : D3D12_CULL_MODE_NONE;
-      /* CULL_FLIP=1: invert the front-face convention. Our VP path may hand
-       * D3D the opposite winding from the guest's, in which case honouring
-       * CULL_FACE culls exactly the faces it should keep. */
       static int _cfl = -1; if (_cfl < 0) _cfl = getenv("CULL_FLIP") ? 1 : 0;
       pd.RasterizerState.FrontCounterClockwise =
           (((cull & 4u) ? 1 : 0) ^ _cfl) ? TRUE : FALSE; }
@@ -5072,9 +5310,6 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     pd.RasterizerState.DepthBias            = depth_bias;
     pd.RasterizerState.SlopeScaledDepthBias = slope_bias;
     pd.RasterizerState.DepthBiasClamp       = 0.0f;
-    /* Blend per the guest's packed key (see rsx_blend_key): dbgfont text needs
-     * straight alpha; demosaic's effect passes blend OFF; DeferredShading's
-     * light accumulation is additive ONE,ONE. */
     pd.BlendState.RenderTarget[0].BlendEnable    = (blend & 1) ? TRUE : FALSE;
     pd.BlendState.RenderTarget[0].SrcBlend       = (blend & 1) ? (D3D12_BLEND)((blend >> 1)  & 0x1F) : D3D12_BLEND_ONE;
     pd.BlendState.RenderTarget[0].DestBlend      = (blend & 1) ? (D3D12_BLEND)((blend >> 6)  & 0x1F) : D3D12_BLEND_ZERO;
@@ -5088,28 +5323,13 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     pd.NumRenderTargets = (UINT)nrt;
     for (int _r = 0; _r < nrt; _r++) {
         pd.RTVFormats[_r] = rtfmt;
-        /* Zero-init leaves RenderTargetWriteMask 0 on secondary targets --
-         * every MRT-B write would be masked off. Mirror RT0's blend state. */
         pd.BlendState.RenderTarget[_r] = pd.BlendState.RenderTarget[0];
     }
-    /* Guest colour write mask (RGBA nibble, already D3D-ordered). cmask is 0xF
-     * by default (unset colour_mask register decodes to all-on); a literal 0
-     * therefore means the guest EXPLICITLY masked every channel -- a depth-only
-     * pass (e.g. DeferredShading's shadow-map generation). Honour it: forcing 0
-     * back to 0xF splatters the depth pass's fragment colour onto the target. */
-    /* CMASK_FORCE=1: ignore the guest colour mask (write RGBA on every draw).
-     * A mis-decoded mask makes geometry rasterize correctly and write nothing,
-     * which is indistinguishable from "the draw never happened". */
     { static int _cf = -1; if (_cf < 0) _cf = getenv("CMASK_FORCE") ? 1 : 0;
       if (_cf) cmask = 0xF; }
     for (int _r = 0; _r < nrt; _r++)
         pd.BlendState.RenderTarget[_r].RenderTargetWriteMask = (UINT8)(cmask & 0xF);
     pd.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
-    /* Guest depth/stencil state (rsx_zs_key). This was a fixed LESS_EQUAL
-     * depth test with writes and no stencil, whatever the title set: God of
-     * War HD's stencil shadow volumes then marked nothing and its shadow pass,
-     * a full-screen reverse-subtract quad meant only for the marked pixels,
-     * darkened the whole frame. */
     {
         D3D12_DEPTH_STENCIL_DESC* ds = &pd.DepthStencilState;
         ds->DepthEnable    = (zs & 1u) ? TRUE : FALSE;
@@ -5127,16 +5347,136 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
         ds->BackFace.StencilDepthFailOp  = (D3D12_STENCIL_OP)(((zs >> 24) & 7u) + 1u);
         ds->BackFace.StencilPassOp       = (D3D12_STENCIL_OP)(((zs >> 27) & 7u) + 1u);
     }
-    /* DEPTH_OFF=1: drop the depth test for guest-FP draws, so submission order
-     * alone decides what is on top. Paired with DRAW_LAST_TEX this puts one
-     * object in front of everything and answers "is it merely occluded?" --
-     * which reordering alone cannot, because a relocated draw still fails the
-     * depth test against whatever is already in the buffer. Diagnostic. */
     { static int doff = -1;
       if (doff < 0) { const char* e = getenv("DEPTH_OFF"); doff = e ? atoi(e) : 0; }
       if (doff) { pd.DepthStencilState.DepthEnable = FALSE;
                   pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO; } }
     pd.SampleDesc.Count = 1;
+
+    D3D12_INPUT_ELEMENT_DESC il[16];
+    ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
+    HRESULT hr = E_FAIL;
+
+    if (allow_async && pso_async_enabled() &&
+        InterlockedCompareExchange(&s_pso_pool_started, 0, 0) != 0 &&
+        s_pso_workers[0] != NULL) {
+        const size_t hlsl_len = strlen(hlsl);
+        /* Fast path for warm cache hits (capped per frame) to avoid pop-in. */
+        if (s_frame_sync_pso_loads < PSO_WARM_LOAD_BUDGET_PER_FRAME &&
+            rsx_dxbc_has_cached(hlsl, hlsl_len, "ps_5_0")) {
+            const double _tfpdx0 = perf_on() ? perf_now() : 0.0;
+            hr = rsx_compile_guest_shader(hlsl, "guest_fp", "ps_5_0", &pb, &e);
+            if (_tfpdx0 > 0.0) { s_perf_dxbc_s += perf_now() - _tfpdx0; s_perf_dxbc_n++; }
+            if (e) { e->lpVtbl->Release(e); e = NULL; }
+            if (SUCCEEDED(hr) && pb) {
+                pd.VS.pShaderBytecode = vsb->lpVtbl->GetBufferPointer(vsb);
+                pd.VS.BytecodeLength  = vsb->lpVtbl->GetBufferSize(vsb);
+                pd.PS.pShaderBytecode = pb->lpVtbl->GetBufferPointer(pb);
+                pd.PS.BytecodeLength  = pb->lpVtbl->GetBufferSize(pb);
+                pso_fill_input_layout(&pd, il, gpu_fetch);
+                const double _tpso0 = perf_on() ? perf_now() : 0.0;
+                hr = rsx_pso_cache_try_load_graphics(&pd, &pso);
+                if (SUCCEEDED(hr) && pso) {
+                    if (_tpso0 > 0.0) { s_perf_pso_create_s += perf_now() - _tpso0; s_perf_pso_create_n++; }
+                    s_frame_sync_pso_loads++;
+                    pb->lpVtbl->Release(pb);
+                    pb = NULL;
+                    goto cache_store;
+                }
+                pso = NULL;
+                pb->lpVtbl->Release(pb);
+                pb = NULL;
+            }
+        }
+
+        /* Offload cold D3DCompile / CreateGraphicsPipelineState to worker pool. */
+        int slot = vp_fp_alloc_slot();
+        if (slot >= 0) {
+            char* hlsl_copy = (char*)malloc(hlsl_len + 1u);
+            if (hlsl_copy) {
+                memcpy(hlsl_copy, hlsl, hlsl_len + 1u);
+                int queued = 0;
+                EnterCriticalSection(&s_pso_q_cs);
+                if (s_pso_q_count < PSO_ASYNC_CAP) {
+                    VPFPEntry* ent = &s_d3d.vp_fp[slot];
+                    ent->fp_addr = fp_addr;
+                    ent->vs_idx  = vs_idx;
+                    ent->vs_hash = vs_hash;
+                    ent->gen     = s_d3d.vp_gen;
+                    ent->blend   = blend;
+                    ent->nrt     = nrt;
+                    ent->rtfmt   = (u32)rtfmt;
+                    ent->ctrl    = ctrl;
+                    ent->ucode_hash = uhash;
+                    ent->cmask   = cmask;
+                    ent->cull    = cull;
+                    ent->cube_mask = cube_mask;
+                    ent->unnorm_mask = unnorm_mask;
+                    if (unnorm_mask)
+                        memcpy(ent->unnorm_dim, unnorm_dim, sizeof(ent->unnorm_dim));
+                    else
+                        memset(ent->unnorm_dim, 0, sizeof(ent->unnorm_dim));
+                    memcpy(ent->gamma_masks, gamma_masks, 16);
+                    memcpy(ent->expand_masks, expand_masks, 16);
+                    memcpy(ent->shadow, shadow, sizeof shadow);
+                    ent->srgb_out   = srgb_out;
+                    ent->alpha_func = alpha_func;
+                    ent->zs      = zs;
+                    ent->depth_bias = depth_bias;
+                    ent->slope_bias_bits = slope_bias_bits;
+                    ent->gpu_fetch  = (u8)(gpu_fetch ? 1u : 0u);
+                    ent->last_frame = s_d3d.frame_count;
+                    ent->pso        = NULL;
+                    ent->failed     = 0;
+                    __atomic_store_n(&ent->compiling, 1, __ATOMIC_RELEASE);
+                    s_pso_hint[pso_hk] = (u16)(slot + 1);
+
+                    vsb->lpVtbl->AddRef(vsb);
+                    PsoAsyncJob* job = &s_pso_q[s_pso_q_tail];
+                    job->slot = slot;
+                    job->gpu_fetch = gpu_fetch;
+                    job->fp_addr = fp_addr;
+                    job->uhash = uhash;
+                    job->vs_idx = vs_idx;
+                    job->hlsl = hlsl_copy;
+                    job->vsb = vsb;
+                    job->pd = pd;
+                    job->pd.VS.pShaderBytecode = NULL;
+                    job->pd.VS.BytecodeLength = 0;
+                    job->pd.PS.pShaderBytecode = NULL;
+                    job->pd.PS.BytecodeLength = 0;
+                    job->pd.InputLayout.pInputElementDescs = NULL;
+                    job->pd.InputLayout.NumElements = 0;
+                    s_pso_q_tail = (s_pso_q_tail + 1u) % PSO_ASYNC_CAP;
+                    s_pso_q_count++;
+                    WakeConditionVariable(&s_pso_q_cv);
+                    queued = 1;
+                }
+                LeaveCriticalSection(&s_pso_q_cs);
+                if (queued) return PSO_ASYNC_PENDING;
+                free(hlsl_copy);
+            }
+        }
+    }
+
+    const double _tfpdx0 = perf_on() ? perf_now() : 0.0;
+    hr = rsx_compile_guest_shader(hlsl, "guest_fp", "ps_5_0", &pb, &e);
+    if (_tfpdx0 > 0.0) { s_perf_dxbc_s += perf_now() - _tfpdx0; s_perf_dxbc_n++; }
+    if (FAILED(hr) || !pb) {
+        static int _e2=0; if (PS3_LOG_FIRST(_e2, 16))
+            printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr,
+                   e ? (const char*)e->lpVtbl->GetBufferPointer(e) : "?");
+        if (e) e->lpVtbl->Release(e);
+        if (pb) pb->lpVtbl->Release(pb);
+        goto cache_store;
+    }
+    if (e) e->lpVtbl->Release(e);
+
+    pd.VS.pShaderBytecode = vsb->lpVtbl->GetBufferPointer(vsb);
+    pd.VS.BytecodeLength  = vsb->lpVtbl->GetBufferSize(vsb);
+    pd.PS.pShaderBytecode = pb->lpVtbl->GetBufferPointer(pb);
+    pd.PS.BytecodeLength  = pb->lpVtbl->GetBufferSize(pb);
+    pso_fill_input_layout(&pd, il, gpu_fetch);
 
     const double _tpso0 = perf_on() ? perf_now() : 0.0;
     hr = rsx_pso_cache_create_graphics(s_d3d.device, &pd, &pso);
@@ -5153,33 +5493,8 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
 
 cache_store:
     {
-        int slot;
-        if (s_d3d.vp_fp_n < VP_FP_CACHE) {
-            slot = s_d3d.vp_fp_n++;
-        } else {  /* evict least-recently-used slot in-place; defer-release GPU PSO */
-            int ev = -1;
-            u64 oldest = ~(u64)0;
-            for (int i = 0; i < VP_FP_CACHE; i++) {
-                if (s_d3d.vp_fp[i].last_frame == s_d3d.frame_count) continue;
-                if (ev < 0 || s_d3d.vp_fp[i].last_frame < oldest) {
-                    oldest = s_d3d.vp_fp[i].last_frame;
-                    ev = i;
-                }
-            }
-            if (ev < 0) {
-                for (int i = 0; i < VP_FP_CACHE; i++) {
-                    if (ev < 0 || s_d3d.vp_fp[i].last_frame < oldest) {
-                        oldest = s_d3d.vp_fp[i].last_frame;
-                        ev = i;
-                    }
-                }
-                if (ev < 0) ev = 0;
-            }
-            d3d12_defer_release_pso(s_d3d.vp_fp[ev].pso);
-            memset(&s_d3d.vp_fp[ev], 0, sizeof(s_d3d.vp_fp[ev]));
-            memset(s_pso_hint, 0, sizeof s_pso_hint);
-            slot = ev;
-        }
+        int slot = vp_fp_alloc_slot();
+        if (slot < 0) return pso;
         VPFPEntry* e = &s_d3d.vp_fp[slot];
         e->fp_addr = fp_addr;
         e->vs_idx  = vs_idx;
@@ -5208,6 +5523,8 @@ cache_store:
         e->slope_bias_bits = slope_bias_bits;
         e->gpu_fetch  = (u8)(gpu_fetch ? 1u : 0u);
         e->last_frame = s_d3d.frame_count;
+        e->compiling  = 0;
+        e->failed     = pso ? 0 : 1;
         e->pso     = pso;
         s_pso_hint[pso_hk] = (u16)(slot + 1);
         return pso;
@@ -5219,7 +5536,8 @@ static DXGI_FORMAT rsx_surface_dxgi(u32 fmt);
 static ID3D12PipelineState* vp_get_fp_pso_for_dr_fast(const D3D12DrawRecord* dr,
                                                       const FpMetaEntry* fm,
                                                       u32 sampled_mask,
-                                                      u32 cube_mask)
+                                                      u32 cube_mask,
+                                                      int allow_async)
 {
     if (!dr || !dr->fp_addr) return NULL;
     u32 unnorm_dim[16][3];
@@ -5278,7 +5596,7 @@ static ID3D12PipelineState* vp_get_fp_pso_for_dr_fast(const D3D12DrawRecord* dr,
         dr->fp_ctrl, dr->cmask, dr->cull, cube_mask,
         unnorm_mask, unnorm_dim, dr->zs_key,
         gamma_masks, expand_masks, shadow, srgb_out, alpha_func,
-        dr->depth_bias, dr->slope_bias, dr->gpu_fetch ? 1 : 0, fm);
+        dr->depth_bias, dr->slope_bias, dr->gpu_fetch ? 1 : 0, fm, allow_async);
 }
 
 static ID3D12PipelineState* vp_get_fp_pso_for_dr(const D3D12DrawRecord* dr)
@@ -5287,7 +5605,7 @@ static ID3D12PipelineState* vp_get_fp_pso_for_dr(const D3D12DrawRecord* dr)
     const FpMetaEntry* fm = fp_meta_get(dr->fp_addr);
     u32 sampled = fm ? fm->sampled_units : 0xFFFFu;
     u32 cube = sampled ? (dr_cube_mask(dr) & sampled) : 0u;
-    return vp_get_fp_pso_for_dr_fast(dr, fm, sampled, cube);
+    return vp_get_fp_pso_for_dr_fast(dr, fm, sampled, cube, 0);
 }
 
 /* Upload the guest texture for a VP draw into a per-frame texture slot
@@ -8383,7 +8701,7 @@ static void d3d12_print_stats(void)
 }
 
 typedef struct {
-    u32 ea, guest_pitch;
+    u32 off, ea, w, h, rw, rh, guest_pitch, byte_size;
     int rt;
     u8  packed_argb;
     u64 packed_offset;
@@ -8399,14 +8717,58 @@ static u64 s_main_rt_readback_end;
 static u32 s_main_rt_sync_first;
 static u64 s_main_rt_sync_end;
 static u8  s_has_main_rt_draw = 0;
+static u8  s_has_sync_rt_draw = 0;
+static u32 s_dirty_sync_rt_off = 0;
+static volatile u64 s_main_rt_sync_ignore_mask[4];
+
+void rsx_d3d12_backend_ignore_main_rt_sync_label(u32 sem_offset)
+{
+    const u32 idx = (sem_offset >> 4) & 0xFFu;
+    __atomic_fetch_or(&s_main_rt_sync_ignore_mask[idx >> 6],
+                      1ull << (idx & 63u), __ATOMIC_RELAXED);
+}
+
+static inline int d3d12_main_rt_sync_label_ignored(u32 sem_offset)
+{
+    const u32 idx = (sem_offset >> 4) & 0xFFu;
+    return (int)((__atomic_load_n(&s_main_rt_sync_ignore_mask[idx >> 6], __ATOMIC_RELAXED) >>
+                  (idx & 63u)) & 1ull);
+}
+
+static inline int d3d12_current_rt_matches_sync(u32 off)
+{
+    const rsx_state* st = s_d3d.current_rsx_state;
+    if (!st || st->color_target == 0) return 0;
+    const int sel = (st->color_target == 2) ? 1 : 0;
+    return rsx_dma_to_loc(st->surface_color_dma[sel]) == 2u &&
+           st->surface_color_offset[sel] == off;
+}
+
+static inline int d3d12_pso_async_rt_allowed(const D3D12DrawRecord* dr)
+{
+    if (!dr || dr->no_color) return 0;
+    if (dr->rt_loc == 2u || dr->rt_mrt_loc[0] == 2u ||
+        dr->rt_mrt_loc[1] == 2u || dr->rt_mrt_loc[2] == 2u)
+        return 0;
+    if (dr->rt_off == 0u) return 1;
+    return (dr->rt_loc == 1u &&
+            s_d3d.guest_width >= 640u && s_d3d.guest_height >= 360u &&
+            dr->rt_w == s_d3d.guest_width && dr->rt_h == s_d3d.guest_height) ? 1 : 0;
+}
 
 static inline void d3d12_note_main_rt_draw(const D3D12DrawRecord* dr)
 {
-    if ((dr->rt_loc == 2u || dr->rt_mrt_loc[0] == 2u ||
-         dr->rt_mrt_loc[1] == 2u || dr->rt_mrt_loc[2] == 2u) &&
-        !dr->no_color &&
-        (dr->is_clear ? (dr->clear_mask & 0xF0u) : dr->cmask))
+    const int color_write = !dr->no_color &&
+                            (dr->is_clear ? (dr->clear_mask & 0xF0u) : dr->cmask);
+    if (!color_write) return;
+    if (dr->rt_loc == 2u || dr->rt_mrt_loc[0] == 2u ||
+        dr->rt_mrt_loc[1] == 2u || dr->rt_mrt_loc[2] == 2u)
         s_has_main_rt_draw = 1;
+    if (dr->rt_loc == 2u && s_main_rt_sync_first < s_main_rt_sync_end &&
+        dr->rt_off >= s_main_rt_sync_first && dr->rt_off < s_main_rt_sync_end) {
+        s_has_sync_rt_draw = 1;
+        s_dirty_sync_rt_off = dr->rt_off;
+    }
 }
 
 void rsx_d3d12_backend_set_main_rt_readback_range(u32 io_offset, u32 bytes)
@@ -8464,7 +8826,7 @@ static int main_rt_force_sync(void)
     static int v = -1;
     if (v < 0) {
         const char* e = getenv("PS3RECOMP_MAIN_RB_SYNC");
-        v = (e && e[0] == '1') ? 1 : 0;
+        v = (e && e[0] == '0') ? 0 : 1;
     }
     return v;
 }
@@ -8501,43 +8863,46 @@ static inline void d3d12_rgba_to_argb_row(u8* dst, const u8* src, u32 w)
 
 static void d3d12_copy_main_rb_surface(const u8* src, const MainRTReadback* copy)
 {
-    OffRT* r = &s_d3d.off_rt[copy->rt];
-    if (!r->res || r->loc != 2u || r->w == 0u || r->h == 0u || r->w > 4096u) return;
-    const u64 span = (u64)copy->guest_pitch * (r->h - 1u) + (u64)r->w * 4u;
-    if (cellGcmResolveIO(r->off) != copy->ea ||
-        !main_rt_mapping_is_contiguous(r->off, copy->ea, span))
+    if (copy->w == 0u || copy->h == 0u || copy->w > 4096u) return;
+    const u64 span = (u64)copy->guest_pitch * (copy->h - 1u) + (u64)copy->w * 4u;
+    if (cellGcmResolveIO(copy->off) != copy->ea ||
+        !main_rt_mapping_is_contiguous(copy->off, copy->ea, span))
         return;
     u8 guest_row[4096 * 4];
     if (copy->packed_argb) {
-        for (u32 y = 0; y < r->h; y++) {
-            const u8* row = src + (size_t)y * r->w * 4u;
-            cellGcmWriteRenderTargetRow(copy->ea + y * copy->guest_pitch, row, r->w * 4u);
+        for (u32 y = 0; y < copy->h; y++) {
+            const u8* row = src + (size_t)y * copy->w * 4u;
+            cellGcmWriteRenderTargetRow(copy->ea + y * copy->guest_pitch, row, copy->w * 4u);
         }
-    } else if (r->rw == r->w && r->rh == r->h) {
-        for (u32 y = 0; y < r->h; y++) {
+    } else if (copy->rw == copy->w && copy->rh == copy->h) {
+        for (u32 y = 0; y < copy->h; y++) {
             const u8* row = src + (size_t)y * copy->layout.Footprint.RowPitch;
-            d3d12_rgba_to_argb_row(guest_row, row, r->w);
-            cellGcmWriteRenderTargetRow(copy->ea + y * copy->guest_pitch, guest_row, r->w * 4u);
+            d3d12_rgba_to_argb_row(guest_row, row, copy->w);
+            cellGcmWriteRenderTargetRow(copy->ea + y * copy->guest_pitch, guest_row, copy->w * 4u);
         }
     } else {
         u32 source_x[4096];
-        for (u32 x = 0; x < r->w; x++)
-            source_x[x] = (x * r->rw + r->rw / 2u) / r->w;
-        for (u32 y = 0; y < r->h; y++) {
-            const u32 sy = (y * r->rh + r->rh / 2u) / r->h;
+        for (u32 x = 0; x < copy->w; x++)
+            source_x[x] = (x * copy->rw + copy->rw / 2u) / copy->w;
+        for (u32 y = 0; y < copy->h; y++) {
+            const u32 sy = (y * copy->rh + copy->rh / 2u) / copy->h;
             const u8* row = src + (size_t)sy * copy->layout.Footprint.RowPitch;
-            for (u32 x = 0; x < r->w; x++) {
+            for (u32 x = 0; x < copy->w; x++) {
                 const u8* px = row + source_x[x] * 4u;
                 guest_row[x * 4u + 0] = px[3];
                 guest_row[x * 4u + 1] = px[0];
                 guest_row[x * 4u + 2] = px[1];
                 guest_row[x * 4u + 3] = px[2];
             }
-            cellGcmWriteRenderTargetRow(copy->ea + y * copy->guest_pitch, guest_row, r->w * 4u);
+            cellGcmWriteRenderTargetRow(copy->ea + y * copy->guest_pitch, guest_row, copy->w * 4u);
         }
     }
-    off_surface_capture_csum(r->loc, r->off, r->byte_size,
-                             &r->guest_ea, &r->guest_probe_len, &r->guest_csum);
+    if (copy->rt >= 0 && copy->rt < MAX_OFF_RTS) {
+        OffRT* r = &s_d3d.off_rt[copy->rt];
+        if (r->res && r->loc == 2u && r->off == copy->off)
+            off_surface_capture_csum(2u, copy->off, copy->byte_size,
+                                     &r->guest_ea, &r->guest_probe_len, &r->guest_csum);
+    }
 }
 
 static int d3d12_ensure_readback_buf(ID3D12Resource** slot_buf, u64* slot_cap, u64 bytes)
@@ -8678,10 +9043,8 @@ static void complete_async_main_rt_readbacks(u32 slot)
     if (rb_ft0) {
         const uint64_t rb_ft1 = ps3_ft_now();
         if (rb_ft1 - rb_ft0 >= ps3_ft_min_ns()) {
-            const u32 rw = (count && s_async_main_rb_copies[slot][0].rt >= 0 && s_async_main_rb_copies[slot][0].rt < MAX_OFF_RTS)
-                ? s_d3d.off_rt[s_async_main_rb_copies[slot][0].rt].w : 0u;
-            const u32 rh = (count && s_async_main_rb_copies[slot][0].rt >= 0 && s_async_main_rb_copies[slot][0].rt < MAX_OFF_RTS)
-                ? s_d3d.off_rt[s_async_main_rb_copies[slot][0].rt].h : 0u;
+            const u32 rw = count ? s_async_main_rb_copies[slot][0].w : 0u;
+            const u32 rh = count ? s_async_main_rb_copies[slot][0].h : 0u;
             ps3_ft_span(PS3_FT_READBACK, count, rw, rh, rb_ft0, rb_ft1);
         }
     }
@@ -8710,8 +9073,14 @@ static void queue_async_main_rt_readbacks(u32 slot, const u32* pitches)
 
         MainRTReadback* copy = &s_async_main_rb_copies[slot][count++];
         copy->rt = i;
+        copy->off = r->off;
         copy->ea = ea;
+        copy->w = r->w;
+        copy->h = r->h;
+        copy->rw = r->rw;
+        copy->rh = r->rh;
         copy->guest_pitch = pitch;
+        copy->byte_size = r->byte_size;
         copy->packed_argb = 0;
         copy->packed_offset = (packed_bytes + 255u) & ~255ull;
         copy->packed_bytes = r->w * r->h * 4u;
@@ -8916,8 +9285,14 @@ static ID3D12Resource* queue_main_rt_readbacks(const u32* pitches, int sync_only
 
         MainRTReadback* copy = &copies[(*count)++];
         copy->rt = i;
+        copy->off = r->off;
         copy->ea = ea;
+        copy->w = r->w;
+        copy->h = r->h;
+        copy->rw = r->rw;
+        copy->rh = r->rh;
         copy->guest_pitch = pitch;
+        copy->byte_size = r->byte_size;
         copy->packed_argb = 0;
         copy->packed_offset = (packed_bytes + 255u) & ~255ull;
         copy->packed_bytes = r->w * r->h * 4u;
@@ -8980,8 +9355,8 @@ static void finish_main_rt_readbacks(ID3D12Resource* buffer, const MainRTReadbac
     }
     if (rb_p0 > 0.0) { s_perf_readback_s += perf_now() - rb_p0; s_perf_readback_n++; }
     if (rb_ft0) {
-        const u32 rw = (count && copies[0].rt >= 0 && copies[0].rt < MAX_OFF_RTS) ? s_d3d.off_rt[copies[0].rt].w : 0u;
-        const u32 rh = (count && copies[0].rt >= 0 && copies[0].rt < MAX_OFF_RTS) ? s_d3d.off_rt[copies[0].rt].h : 0u;
+        const u32 rw = count ? copies[0].w : 0u;
+        const u32 rh = count ? copies[0].h : 0u;
         ps3_ft_span(PS3_FT_READBACK, count, rw, rh, rb_ft0, ps3_ft_now());
     }
 }
@@ -9678,6 +10053,7 @@ static void render_frame_exec(const D3D12RenderJob* job)
     } SrvWinCacheEntry;
     static SrvWinCacheEntry s_srv_win_cache[4096];
     const D3D12DrawRecord* prev_pso_dr = NULL;
+    s_frame_sync_pso_loads = 0u;
     for (u32 _d = 0; _d < rf_draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &rf_draws[_d];
         if (!dr->is_vp || dr->is_clear) continue;
@@ -10146,8 +10522,13 @@ static void render_frame_exec(const D3D12RenderJob* job)
         double _ps0 = perf_on() ? perf_now() : 0.0;
         dr->pso = NULL;
         if (dr->fp_addr) {
+            const int allow_async = (pso_async_enabled() && s_present_this_frame &&
+                                     s_d3d.frame_count >= 120u &&
+                                     d3d12_pso_async_rt_allowed(dr)) ? 1 : 0;
             int pso_same = 0;
             if (prev_pso_dr && prev_pso_dr->pso &&
+                !(prev_pso_dr->pso == PSO_ASYNC_PENDING && !allow_async) &&
+                dr->rt_loc == prev_pso_dr->rt_loc &&
                 dr->fp_addr == prev_pso_dr->fp_addr &&
                 dr->vs_idx == prev_pso_dr->vs_idx &&
                 dr->blend_key == prev_pso_dr->blend_key &&
@@ -10189,7 +10570,7 @@ static void render_frame_exec(const D3D12RenderJob* job)
             if (pso_same) {
                 dr->pso = prev_pso_dr->pso;
             } else {
-                dr->pso = vp_get_fp_pso_for_dr_fast(dr, fm, sampled_mask, cube_mask);
+                dr->pso = vp_get_fp_pso_for_dr_fast(dr, fm, sampled_mask, cube_mask, allow_async);
             }
             if (dr->pso) prev_pso_dr = dr;
         }
@@ -10908,6 +11289,7 @@ static void render_frame_exec(const D3D12RenderJob* job)
                 /* Per-draw pipeline: reuse PSO resolved in prepass; skip
                  * redundant SetPipelineState / OMSetStencilRef / viewport calls. */
                 ID3D12PipelineState* dpso = dr->pso;
+                if (dpso == PSO_ASYNC_PENDING) continue;
                 if (dpso) s_d3d12_stats.vp_guest_fp++;
                 else s_d3d12_stats.vp_fallback_ps++;
                 ID3D12PipelineState* want_pso = dpso ? dpso : vpso;
@@ -11337,9 +11719,8 @@ static void render_frame_exec(const D3D12RenderJob* job)
         s_t_prev = now;
         if (++s_n % 20 == 0) {
             rsx_dxbc_report();
-            rsx_dxbc_maybe_flush();
             rsx_pso_cache_report();
-            rsx_pso_cache_maybe_flush();
+            d3d12_request_cache_flush();
             double fr = s_perf_frame > 0 ? s_perf_frame : 1;
             fprintf(stderr, "[PERF] %.2f fps (%.2f ms/f) | tex %.2fs (%.0f%%, %d calls) | vtx %.2fs"
                             " (%.0f%%, %.0fk verts) | sc hit=%u miss=%u prom=%u (vb=%.1fMB) | gf=%u (%.1fMB, fb=%u) | render_frame %.2fs (%.0f%%)"
@@ -11961,8 +12342,7 @@ skip_dump_consider: ;
     if (s_present_this_frame) {
         s_d3d.present_epoch++;
         if ((s_d3d.frame_count % 120u) == 0u) {
-            rsx_dxbc_maybe_flush();
-            rsx_pso_cache_maybe_flush();
+            d3d12_request_cache_flush();
         }
     }
 
@@ -12008,7 +12388,9 @@ static void submit_render_frame(int present, int allow_async)
         s_has_cap_env = (getenv("RTT_SAVERT") || getenv("RSX_CAP_TRIG") || getenv("VP_SYNC")) ? 1 : 0;
     const int legacy_tex_dirty = (s_d3d.vb_offset > 0 && s_d3d.tex_bound && s_d3d.tex_dirty);
     const int dump_sync = (s_d3d.dump_frames_left > 0 && s_d3d.dump_skip_left <= 1);
-    const int sync_main_rt_pending = (s_has_main_rt_draw && s_main_rt_sync_first < s_main_rt_sync_end);
+    const int sync_main_rt_pending = (s_has_main_rt_draw &&
+        (s_main_rt_sync_first < s_main_rt_sync_end ||
+         (main_rt_force_sync() && s_main_rt_readback_first < s_main_rt_readback_end)));
     const int need_sync = (!allow_async || !present || !d3d12_rt_enabled() || !s_rt_running ||
                            !s_d3d.vp_ready || s_static_need_reset || legacy_tex_dirty ||
                            dump_sync || s_has_cap_env || sync_main_rt_pending);
@@ -12073,6 +12455,8 @@ static void submit_render_frame(int present, int allow_async)
     s_static_promote_n[p] = 0;
     s_d3d.draw_count      = 0;
     s_has_main_rt_draw    = 0;
+    s_has_sync_rt_draw    = 0;
+    s_dirty_sync_rt_off   = 0;
     s_ix_run_valid        = 0;
     s_cb_prev_valid       = 0;
     s_fpcb_prev_valid     = 0;
@@ -12235,12 +12619,17 @@ static void d3d12_flush_offscreen_batch(void)
     submit_render_frame(0, 0);
 }
 
-static void d3d12_sync_main_rts(void* userdata)
+static void d3d12_sync_main_rts(void* userdata, u32 sem_offset)
 {
     (void)userdata;
     if (!s_d3d.initialized) return;
+    if (!s_has_sync_rt_draw || s_main_rt_sync_first >= s_main_rt_sync_end) return;
+    if (sem_offset != 0xFFFFFFFFu &&
+        d3d12_main_rt_sync_label_ignored(sem_offset) &&
+        d3d12_current_rt_matches_sync(s_dirty_sync_rt_off))
+        return;
     d3d12_rt_wait_idle();
-    if (!s_has_main_rt_draw || s_main_rt_sync_first >= s_main_rt_sync_end) return;
+    if (!s_has_sync_rt_draw || s_main_rt_sync_first >= s_main_rt_sync_end) return;
     for (u32 i = 0; i < s_d3d.draw_count; ++i) {
         const D3D12DrawRecord* dr = &s_d3d.draws[i];
         if (dr->rt_loc == 2u && dr->rt_off >= s_main_rt_sync_first &&
@@ -12405,6 +12794,13 @@ static void d3d12_set_render_target(void* ud, const rsx_state* state)
 {
     (void)ud;
     s_d3d.current_rsx_state = state;
+    if (s_d3d.initialized && s_has_sync_rt_draw &&
+        s_main_rt_sync_first < s_main_rt_sync_end &&
+        !d3d12_current_rt_matches_sync(s_dirty_sync_rt_off)) {
+        s_sync_main_rts_flush = 1;
+        d3d12_flush_offscreen_batch();
+        s_sync_main_rts_flush = 0;
+    }
     /* Log only the first few; set_render_target is called every frame and
      * floods the log otherwise. */
     static int s_count = 0;
@@ -16248,6 +16644,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 
     s_d3d.initialized = 1;
     s_d3d.last_fps_time = GetTickCount64();
+    d3d12_async_pso_start();
     d3d12_rt_start();
 
     printf("[D3D12] Backend ready: %ux%u (guest %ux%u, scale %u/%u)\n",
@@ -16261,6 +16658,7 @@ void rsx_d3d12_backend_shutdown(void)
     if (!s_d3d.initialized) return;
 
     d3d12_rt_shutdown();
+    d3d12_async_pso_shutdown();
     wait_for_gpu();
     d3d12_flush_deferred_releases();
     memset(s_tex_ht, 0, sizeof(s_tex_ht));

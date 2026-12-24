@@ -47,6 +47,10 @@ void rsx_d3d12_backend_set_main_rt_readback_range(u32 io_offset, u32 bytes);
 /* Optional additional range that must be visible at texture label release. */
 void rsx_d3d12_backend_set_main_rt_sync_range(u32 io_offset, u32 bytes);
 
+/* Mark a texture-read semaphore label offset as belonging to Edge geometry
+ * ring-buffer releases so it does not trigger synchronous MAIN-RAM RT syncs. */
+void rsx_d3d12_backend_ignore_main_rt_sync_label(u32 sem_offset);
+
 /* Scale the X component of one fragment constant for a specific BC1 material.
  * The signature is the first two blocks of a 512x512 diffuse texture on unit 1. */
 void rsx_d3d12_backend_set_material_gain(u32 shader_hash, const u8 signature[16],

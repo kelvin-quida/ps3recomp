@@ -360,6 +360,8 @@ typedef struct rsx_state {
     u32 vertex_data_base_index;
     int restart_index_enable;
     u32 restart_index;
+    u32 sem_offset;
+    u32 sem_context_dma;
 
     /* Current draw state */
     u32 primitive_type;
@@ -487,7 +489,7 @@ typedef struct rsx_backend {
     void (*bind_texture)(void* userdata, u32 unit, const rsx_texture_state* tex);
 
     /* Publish pending CPU-readable targets before releasing a texture label. */
-    void (*sync_main_rts)(void* userdata);
+    void (*sync_main_rts)(void* userdata, u32 sem_offset);
 } rsx_backend;
 
 /* Register a backend. Call before any RSX processing. */

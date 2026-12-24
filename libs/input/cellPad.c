@@ -123,6 +123,14 @@ static SDL_JoystickGUID    s_sdl_last_guid[PAD_MAX_HOST_PORTS];
 static int                 s_sdl_had[PAD_MAX_HOST_PORTS];
 static unsigned long long  s_sdl_scan_ms;   /* last device-list scan (pad_now_ms) */
 static int s_sdl_inited = 0;
+#if PAD_BACKEND_SDL3
+static HANDLE              s_sdl_thread = NULL;
+static HANDLE              s_sdl_init_evt = NULL;
+static volatile LONG       s_sdl_stop = 0;
+static volatile LONG       s_sdl_rumble_dirty[PAD_MAX_HOST_PORTS];
+static PadHostState        s_sdl_shadow[PAD_MAX_HOST_PORTS];
+static int                 s_sdl_atexit_reg = 0;
+#endif
 #endif
 
 /* A port with no device behind it: nothing pressed and both sticks CENTRED.
@@ -544,18 +552,28 @@ static u8 pad_sdl_trigger_to_u8(int raw)
 }
 
 /* Send port i's rumble state to its controller, with a fresh duration. */
+#if PAD_BACKEND_SDL3
+static void pad_sdl_rumble_send_vals(int i, u16 lo, u16 hi)
+{
+    SDL_GameController* gc = s_sdl_controllers[i];
+    if (!gc) return;
+    PadRumble* r = &s_rumble[i];
+    const int on = lo || hi;
+    if (!on && !r->sent_ms) return;
+    SDL_GameControllerRumble(gc, lo, hi, on ? PAD_RUMBLE_HOLD_MS : 0);
+    r->sent_ms = on ? pad_now_ms() : 0;
+}
+#else
 static void pad_sdl_rumble_send(int i)
 {
     SDL_GameController* gc = s_sdl_controllers[i];
     if (!gc) return;
     PadRumble* r = &s_rumble[i];
     const int on = r->lo || r->hi;
-#if PAD_BACKEND_SDL3
-    if (!on && !r->sent_ms) return;
-#endif
     SDL_GameControllerRumble(gc, r->lo, r->hi, on ? PAD_RUMBLE_HOLD_MS : 0);
     r->sent_ms = on ? pad_now_ms() : 0;
 }
+#endif
 
 /* ---- hot-plug ------------------------------------------------------------
  * A DualSense over Bluetooth drops off when it is switched off or idles, and
@@ -600,7 +618,11 @@ static void pad_sdl_close(int p, int gone)
     s_sdl_controllers[p] = NULL;
     s_sdl_ids[p] = PAD_SDL_NO_ID;
     memset(&s_rumble[p], 0, sizeof s_rumble[p]);
+#if PAD_BACKEND_SDL3
+    pad_host_release(&s_sdl_shadow[p]);
+#else
     pad_host_release(&s_host_state[p]);
+#endif
 }
 
 /* Open every game controller SDL lists that no port has yet. */
@@ -687,7 +709,7 @@ static void pad_sdl_hotplug(int force)
     pad_sdl_scan();
 }
 
-static void pad_poll_sdl(void)
+static void pad_poll_sdl_into(PadHostState out_state[PAD_MAX_HOST_PORTS])
 {
 #if PAD_BACKEND_SDL3
     if (!s_sdl_inited) return;
@@ -698,16 +720,31 @@ static void pad_poll_sdl(void)
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
         SDL_GameController* gc = s_sdl_controllers[i];
         if (!gc) {
-            pad_host_release(&s_host_state[i]);
+            pad_host_release(&out_state[i]);
+            pad_lock();
             memset(&s_rumble[i], 0, sizeof s_rumble[i]);
+            pad_unlock();
             continue;
         }
 
-        s_host_state[i].connected = 1;
+        out_state[i].connected = 1;
 
-        /* Keep a rumble the title set going (see PAD_RUMBLE_HOLD_MS). */
+        /* Apply queued rumble updates or keep an active rumble alive. */
+#if PAD_BACKEND_SDL3
+        const int rdirty = (InterlockedExchange(&s_sdl_rumble_dirty[i], 0) != 0);
+        const int rrenew = (s_rumble[i].sent_ms && pad_now_ms() - s_rumble[i].sent_ms >= PAD_RUMBLE_RENEW_MS);
+        if (rdirty || rrenew) {
+            u16 lo, hi;
+            pad_lock();
+            lo = s_rumble[i].lo;
+            hi = s_rumble[i].hi;
+            pad_unlock();
+            pad_sdl_rumble_send_vals(i, lo, hi);
+        }
+#else
         if (s_rumble[i].sent_ms && pad_now_ms() - s_rumble[i].sent_ms >= PAD_RUMBLE_RENEW_MS)
             pad_sdl_rumble_send(i);
+#endif
 
         u16 btns = 0;
         if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_BACK))          btns |= CELL_PAD_CTRL_SELECT;
@@ -736,54 +773,123 @@ static void pad_poll_sdl(void)
         if (rt > 3000) btns |= CELL_PAD_CTRL_R2;
 #endif
 
-        s_host_state[i].buttons = btns;
+        out_state[i].buttons = btns;
 
         /* Analog sticks */
-        s_host_state[i].analog_lx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX));
-        s_host_state[i].analog_ly = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY));
-        s_host_state[i].analog_rx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTX));
-        s_host_state[i].analog_ry = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTY));
+        out_state[i].analog_lx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX));
+        out_state[i].analog_ly = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY));
+        out_state[i].analog_rx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTX));
+        out_state[i].analog_ry = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTY));
 
         /* Triggers */
-        s_host_state[i].trigger_l2 = pad_sdl_trigger_to_u8(lt);
-        s_host_state[i].trigger_r2 = pad_sdl_trigger_to_u8(rt);
+        out_state[i].trigger_l2 = pad_sdl_trigger_to_u8(lt);
+        out_state[i].trigger_r2 = pad_sdl_trigger_to_u8(rt);
 
         /* Pressure: SDL has digital buttons, so 0 or 255 */
-        s_host_state[i].press_up       = (btns & CELL_PAD_CTRL_UP)       ? 255 : 0;
-        s_host_state[i].press_down     = (btns & CELL_PAD_CTRL_DOWN)     ? 255 : 0;
-        s_host_state[i].press_left     = (btns & CELL_PAD_CTRL_LEFT)     ? 255 : 0;
-        s_host_state[i].press_right    = (btns & CELL_PAD_CTRL_RIGHT)    ? 255 : 0;
-        s_host_state[i].press_triangle = (btns & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
-        s_host_state[i].press_circle   = (btns & CELL_PAD_CTRL_CIRCLE)   ? 255 : 0;
-        s_host_state[i].press_cross    = (btns & CELL_PAD_CTRL_CROSS)    ? 255 : 0;
-        s_host_state[i].press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
-        s_host_state[i].press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
-        s_host_state[i].press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
+        out_state[i].press_up       = (btns & CELL_PAD_CTRL_UP)       ? 255 : 0;
+        out_state[i].press_down     = (btns & CELL_PAD_CTRL_DOWN)     ? 255 : 0;
+        out_state[i].press_left     = (btns & CELL_PAD_CTRL_LEFT)     ? 255 : 0;
+        out_state[i].press_right    = (btns & CELL_PAD_CTRL_RIGHT)    ? 255 : 0;
+        out_state[i].press_triangle = (btns & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
+        out_state[i].press_circle   = (btns & CELL_PAD_CTRL_CIRCLE)   ? 255 : 0;
+        out_state[i].press_cross    = (btns & CELL_PAD_CTRL_CROSS)    ? 255 : 0;
+        out_state[i].press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
+        out_state[i].press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
+        out_state[i].press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
     }
 }
 
-#if PAD_BACKEND_SDL3
-void cellPadHostInit(void)
+#if !PAD_BACKEND_SDL3
+static void pad_poll_sdl(void)
 {
-    if (s_sdl_inited) return;
+    pad_poll_sdl_into(s_host_state);
+}
+#endif
 
-    /* This runner owns a Win32 window and polls from the guest's threads.
-     * Initialize SDL on the host main thread, before starting the guest. */
+#if PAD_BACKEND_SDL3
+static void pad_sdl_stop_thread(void)
+{
+    if (!s_sdl_thread) return;
+    InterlockedExchange(&s_sdl_stop, 1);
+    if (WaitForSingleObject(s_sdl_thread, 500) == WAIT_OBJECT_0) {
+        CloseHandle(s_sdl_thread);
+        s_sdl_thread = NULL;
+    }
+    if (s_sdl_init_evt) {
+        CloseHandle(s_sdl_init_evt);
+        s_sdl_init_evt = NULL;
+    }
+}
+
+static DWORD WINAPI pad_sdl_poll_thread(LPVOID arg)
+{
+    (void)arg;
+    /* Keep all SDL3 gamepad init, polling, hotplug, rumble, and close calls
+     * on this single dedicated background thread so the guest main thread
+     * never stalls in SDL_UpdateGamepads() or SDL_GetGamepads(). */
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     /* The Windows Sony driver and DsHidMini in SXS mode expose SIXAXIS reports. */
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS3_SIXAXIS_DRIVER, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_ENHANCED_REPORTS, "auto");
     s_sdl_inited = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
-    if (!s_sdl_inited)
+    if (!s_sdl_inited) {
         fprintf(stderr, "[cellPad] SDL3 gamepad initialization failed: %s\n", SDL_GetError());
+        if (s_sdl_init_evt) SetEvent(s_sdl_init_evt);
+        return 0;
+    }
+
+    memset(s_sdl_controllers, 0, sizeof(s_sdl_controllers));
+    for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) {
+        s_sdl_ids[p] = PAD_SDL_NO_ID;
+        pad_host_release(&s_sdl_shadow[p]);
+    }
+    pad_sdl_hotplug(1);
+    if (s_sdl_init_evt) SetEvent(s_sdl_init_evt);
+
+    while (!InterlockedCompareExchange(&s_sdl_stop, 0, 0)) {
+        pad_poll_sdl_into(s_sdl_shadow);
+        pad_lock();
+        for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) {
+            s_host_state[p] = s_sdl_shadow[p];
+            s_data_fresh[p] = 1;
+        }
+        pad_unlock();
+        Sleep(4);
+    }
+
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) pad_sdl_close(i, 0);
+    pad_lock();
+    memset(s_rumble, 0, sizeof s_rumble);
+    pad_unlock();
+    return 0;
+}
+
+void cellPadHostInit(void)
+{
+    if (s_sdl_thread) return;
+    InterlockedExchange(&s_sdl_stop, 0);
+    if (!s_sdl_init_evt)
+        s_sdl_init_evt = CreateEventA(NULL, TRUE, FALSE, NULL);
+    s_sdl_thread = CreateThread(NULL, 1024u * 1024u, pad_sdl_poll_thread, NULL, 0, NULL);
+    if (!s_sdl_thread) {
+        fprintf(stderr, "[cellPad] failed to start SDL3 polling thread\n");
+        return;
+    }
+    if (!s_sdl_atexit_reg) {
+        s_sdl_atexit_reg = 1;
+        atexit(pad_sdl_stop_thread);
+    }
+    if (s_sdl_init_evt)
+        WaitForSingleObject(s_sdl_init_evt, 2000);
 }
 #endif
 
 static void pad_init_backend(void)
 {
 #if PAD_BACKEND_SDL3
-    if (!s_sdl_inited) return;
+    if (!s_sdl_thread) cellPadHostInit();
+    return;
 #else
     if (!s_sdl_inited) {
         /* Face buttons by position, as on a PlayStation pad: SDL's A is
@@ -816,18 +922,29 @@ static void pad_init_backend(void)
         }
         s_sdl_inited = 1;
     }
-#endif
     memset(s_sdl_controllers, 0, sizeof(s_sdl_controllers));
     for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) s_sdl_ids[p] = PAD_SDL_NO_ID;
 
     /* Open any controllers already connected */
     pad_sdl_hotplug(1);
+#endif
 }
 
 static void pad_shutdown_backend(void)
 {
+#if PAD_BACKEND_SDL3
+    /* The background thread owns s_sdl_controllers; queue motor stop only. */
+    pad_lock();
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+        s_rumble[i].lo = 0;
+        s_rumble[i].hi = 0;
+        InterlockedExchange(&s_sdl_rumble_dirty[i], 1);
+    }
+    pad_unlock();
+#else
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) pad_sdl_close(i, 0);
     memset(s_rumble, 0, sizeof s_rumble);
+#endif
 }
 
 #endif /* SDL gamepad backends */
@@ -877,8 +994,10 @@ static void pad_poll_backend(void)
 
 #if PAD_BACKEND_XINPUT
     pad_poll_xinput();
-#elif PAD_BACKEND_SDL2 || PAD_BACKEND_SDL3
+#elif PAD_BACKEND_SDL2
     pad_poll_sdl();
+#elif PAD_BACKEND_SDL3
+    /* SDL3 polling & hotplug run on s_sdl_thread; guest reads cached state. */
 #endif
     if (!s_host_state[0].connected) pad_poll_keyboard();
     pad_track_assign();
@@ -1586,7 +1705,13 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
     }
 #endif
 
-#if PAD_BACKEND_SDL2 || PAD_BACKEND_SDL3
+#if PAD_BACKEND_SDL3
+    pad_lock();
+    s_rumble[port_no].lo = lo;
+    s_rumble[port_no].hi = hi;
+    InterlockedExchange(&s_sdl_rumble_dirty[port_no], 1);
+    pad_unlock();
+#elif PAD_BACKEND_SDL2
     pad_lock();
     s_rumble[port_no].lo = lo;
     s_rumble[port_no].hi = hi;

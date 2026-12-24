@@ -2755,7 +2755,11 @@ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u3
     if (m == 0x1D74u) {
         rsx_backend* backend = rsx_get_backend();
         if (backend && backend->sync_main_rts)
-            backend->sync_main_rts(backend->userdata);
+            backend->sync_main_rts(backend->userdata, st ? st->sem_offset : 0u);
+    } else if (m == 0x1D70u || m == 0x0050u) {
+        rsx_backend* backend = rsx_get_backend();
+        if (backend && backend->sync_main_rts)
+            backend->sync_main_rts(backend->userdata, 0xFFFFFFFFu);
     }
     /* NV4097 back-end write / texture-read semaphore release: the label lands
      * inside rsx_process_method, so publish `get` past the command first, as
@@ -3267,6 +3271,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     }
                     if (m == 0x64u)      s_sema_offset = v;
                     else if (m == 0x6Cu) {
+                        rsx_backend* backend = rsx_get_backend();
+                        if (backend && backend->sync_main_rts)
+                            backend->sync_main_rts(backend->userdata, 0xFFFFFFFFu);
                         /* The RSX has fetched past a RELEASE before its
                          * semaphore write lands, so a guest that sees the
                          * label must also see `get` past the command. `get`

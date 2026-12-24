@@ -74,6 +74,7 @@ static uint32_t rsx_dxbc_dirty = 0;
 static uint32_t rsx_dxbc_saved_kb = 0;
 static ULONGLONG rsx_dxbc_last_flush = 0;
 static LONG rsx_dxbc_closed = 0;
+static LONG rsx_dxbc_flushing = 0;
 
 static LONG rsx_dxbc_hits, rsx_dxbc_compiles, rsx_dxbc_writes;
 static LONG rsx_dxbc_pack_hits, rsx_dxbc_legacy_hits;
@@ -273,45 +274,6 @@ static void rsx_dxbc_load_pack_locked(void)
     }
 }
 
-static void rsx_dxbc_flush_locked(void)
-{
-    if (!rsx_dxbc_disk_enabled || !rsx_dxbc_dirty || !rsx_dxbc_pack_path[0]) return;
-    wchar_t tmp_path[MAX_PATH];
-    int n = swprintf(tmp_path, MAX_PATH, L"%ls.tmp", rsx_dxbc_pack_path);
-    if (n <= 0 || n >= MAX_PATH) return;
-
-    FILE* f = _wfopen(tmp_path, L"wb");
-    if (!f) return;
-
-    rsx_dxbc_pack_hdr hdr;
-    memcpy(hdr.magic, RSX_DXBC_PACK_MAGIC, 8);
-    hdr.version = RSX_DXBC_PACK_VERSION;
-    hdr.count = rsx_dxbc_entry_count;
-    int ok = (fwrite(&hdr, sizeof(hdr), 1, f) == 1);
-    size_t total_bytes = sizeof(hdr);
-    for (uint32_t i = 0; ok && i < rsx_dxbc_entry_count; i++) {
-        const rsx_dxbc_entry* e = &rsx_dxbc_entries[i];
-        rsx_dxbc_pack_entry_hdr eh;
-        memset(&eh, 0, sizeof(eh));
-        eh.h1 = e->h1;
-        eh.h2 = e->h2;
-        eh.hlsl_len = e->hlsl_len;
-        eh.size = e->size;
-        eh.bc_hash = e->bc_hash;
-        memcpy(eh.profile, e->profile, sizeof(eh.profile));
-        ok = (fwrite(&eh, sizeof(eh), 1, f) == 1) &&
-             (fwrite(e->data, 1, e->size, f) == e->size);
-        total_bytes += sizeof(eh) + e->size;
-    }
-    if (fclose(f) == 0 && ok && MoveFileExW(tmp_path, rsx_dxbc_pack_path, MOVEFILE_REPLACE_EXISTING)) {
-        rsx_dxbc_dirty = 0;
-        rsx_dxbc_saved_kb = (uint32_t)(total_bytes / 1024u);
-        rsx_dxbc_last_flush = GetTickCount64();
-    } else {
-        DeleteFileW(tmp_path);
-    }
-}
-
 static BOOL CALLBACK rsx_dxbc_init(PINIT_ONCE once, PVOID parameter, PVOID* context)
 {
     (void)once;
@@ -415,22 +377,113 @@ static ID3DBlob* rsx_dxbc_load_legacy(const char* hlsl, size_t length, const cha
     return blob;
 }
 
+static void rsx_dxbc_flush_unlocked(int wait_if_busy)
+{
+    if (!rsx_dxbc_disk_enabled || !rsx_dxbc_pack_path[0]) return;
+    while (InterlockedCompareExchange(&rsx_dxbc_flushing, 1, 0) != 0) {
+        if (!wait_if_busy) return;
+        Sleep(1);
+    }
+
+    uint8_t* buf = NULL;
+    size_t total_bytes = 0;
+    uint32_t flushed_dirty = 0;
+
+    EnterCriticalSection(&rsx_dxbc_cs);
+    if (rsx_dxbc_dirty > 0) {
+        flushed_dirty = rsx_dxbc_dirty;
+        total_bytes = sizeof(rsx_dxbc_pack_hdr);
+        for (uint32_t i = 0; i < rsx_dxbc_entry_count; i++)
+            total_bytes += sizeof(rsx_dxbc_pack_entry_hdr) + rsx_dxbc_entries[i].size;
+        buf = (uint8_t*)malloc(total_bytes);
+        if (buf) {
+            size_t off = 0;
+            rsx_dxbc_pack_hdr hdr;
+            memcpy(hdr.magic, RSX_DXBC_PACK_MAGIC, 8);
+            hdr.version = RSX_DXBC_PACK_VERSION;
+            hdr.count = rsx_dxbc_entry_count;
+            memcpy(buf + off, &hdr, sizeof(hdr));
+            off += sizeof(hdr);
+            for (uint32_t i = 0; i < rsx_dxbc_entry_count; i++) {
+                const rsx_dxbc_entry* e = &rsx_dxbc_entries[i];
+                rsx_dxbc_pack_entry_hdr eh;
+                memset(&eh, 0, sizeof(eh));
+                eh.h1 = e->h1;
+                eh.h2 = e->h2;
+                eh.hlsl_len = e->hlsl_len;
+                eh.size = e->size;
+                eh.bc_hash = e->bc_hash;
+                memcpy(eh.profile, e->profile, sizeof(eh.profile));
+                memcpy(buf + off, &eh, sizeof(eh));
+                off += sizeof(eh);
+                memcpy(buf + off, e->data, e->size);
+                off += e->size;
+            }
+        }
+    }
+    LeaveCriticalSection(&rsx_dxbc_cs);
+
+    if (buf && total_bytes > 0) {
+        wchar_t tmp_path[MAX_PATH];
+        int n = swprintf(tmp_path, MAX_PATH, L"%ls.tmp", rsx_dxbc_pack_path);
+        int wrote = 0;
+        if (n > 0 && n < MAX_PATH) {
+            FILE* f = _wfopen(tmp_path, L"wb");
+            if (f) {
+                int ok = (fwrite(buf, 1, total_bytes, f) == total_bytes);
+                if (fclose(f) == 0 && ok &&
+                    MoveFileExW(tmp_path, rsx_dxbc_pack_path, MOVEFILE_REPLACE_EXISTING)) {
+                    wrote = 1;
+                } else {
+                    DeleteFileW(tmp_path);
+                }
+            }
+        }
+        free(buf);
+        if (wrote) {
+            EnterCriticalSection(&rsx_dxbc_cs);
+            if (rsx_dxbc_dirty <= flushed_dirty)
+                rsx_dxbc_dirty = 0;
+            else
+                rsx_dxbc_dirty -= flushed_dirty;
+            rsx_dxbc_saved_kb = (uint32_t)(total_bytes / 1024u);
+            rsx_dxbc_last_flush = GetTickCount64();
+            LeaveCriticalSection(&rsx_dxbc_cs);
+        }
+    } else if (buf) {
+        free(buf);
+    }
+
+    InterlockedExchange(&rsx_dxbc_flushing, 0);
+}
+
+static int rsx_dxbc_has_cached(const char* hlsl, size_t length, const char* profile)
+{
+    if (!hlsl || length > UINT32_MAX) return 0;
+    InitOnceExecuteOnce(&rsx_dxbc_once, rsx_dxbc_init, NULL, NULL);
+    if (InterlockedCompareExchange(&rsx_dxbc_closed, 0, 0)) return 0;
+    uint64_t h1 = 0, h2 = 0;
+    rsx_dxbc_hash_hlsl(hlsl, length, profile, &h1, &h2);
+    EnterCriticalSection(&rsx_dxbc_cs);
+    int idx = rsx_dxbc_find_locked(h1, h2, (uint32_t)length, profile);
+    LeaveCriticalSection(&rsx_dxbc_cs);
+    return idx >= 0;
+}
+
 static void rsx_dxbc_maybe_flush(void)
 {
     if (InterlockedCompareExchange(&rsx_dxbc_closed, 0, 0)) return;
     if (!rsx_dxbc_disk_enabled || !rsx_dxbc_dirty) return;
     if (rsx_dxbc_dirty >= 32u || (GetTickCount64() - rsx_dxbc_last_flush) >= 3000ULL) {
-        EnterCriticalSection(&rsx_dxbc_cs);
-        rsx_dxbc_flush_locked();
-        LeaveCriticalSection(&rsx_dxbc_cs);
+        rsx_dxbc_flush_unlocked(0);
     }
 }
 
 static void rsx_dxbc_shutdown(void)
 {
     if (InterlockedExchange(&rsx_dxbc_closed, 1)) return;
+    rsx_dxbc_flush_unlocked(1);
     EnterCriticalSection(&rsx_dxbc_cs);
-    rsx_dxbc_flush_locked();
     for (uint32_t i = 0; i < rsx_dxbc_entry_count; i++) {
         if (rsx_dxbc_entries[i].owned) free(rsx_dxbc_entries[i].data);
     }

@@ -13,12 +13,22 @@
 static ID3D12PipelineLibrary* s_pso_lib = NULL;
 static void*                  s_pso_lib_blob = NULL; /* must outlive s_pso_lib */
 static wchar_t                s_pso_cache_path[MAX_PATH];
+static CRITICAL_SECTION       s_pso_lib_cs;
+static INIT_ONCE              s_pso_lib_cs_once = INIT_ONCE_STATIC_INIT;
+static volatile LONG          s_pso_flushing = 0;
 static LONG                   s_pso_lib_hits = 0;
 static LONG                   s_pso_lib_misses = 0;
 static LONG                   s_pso_lib_stored = 0;
 static LONG                   s_pso_lib_dirty = 0;
 static size_t                 s_pso_lib_saved_bytes = 0;
 static int                    s_pso_atexit_reg = 0;
+
+static BOOL CALLBACK rsx_pso_cs_init(PINIT_ONCE once, PVOID param, PVOID* ctx)
+{
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&s_pso_lib_cs);
+    return TRUE;
+}
 
 static void rsx_pso_fnv_bytes(uint64_t* h1, uint64_t* h2, const void* data, size_t n)
 {
@@ -103,47 +113,75 @@ static void rsx_pso_cache_make_name(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd
     swprintf(out, 48, L"g_%016llx_%016llx", (unsigned long long)h1, (unsigned long long)h2);
 }
 
-static void rsx_pso_cache_save(void)
+static void rsx_pso_cache_save_ex(int wait_if_busy)
 {
     if (!s_pso_lib || !s_pso_cache_path[0]) return;
-    if (InterlockedCompareExchange(&s_pso_lib_dirty, 0, 0) == 0) return;
-
-    SIZE_T sz = s_pso_lib->lpVtbl->GetSerializedSize(s_pso_lib);
-    if (sz < 16 || sz > RSX_PSO_LIB_LIMIT) return;
-
-    void* buf = malloc(sz);
-    if (!buf) return;
-    if (FAILED(s_pso_lib->lpVtbl->Serialize(s_pso_lib, buf, sz))) {
-        free(buf);
-        return;
+    while (InterlockedCompareExchange(&s_pso_flushing, 1, 0) != 0) {
+        if (!wait_if_busy) return;
+        Sleep(1);
     }
 
-    wchar_t dir[MAX_PATH];
-    wcscpy_s(dir, MAX_PATH, s_pso_cache_path);
-    wchar_t* slash = wcsrchr(dir, L'\\');
-    if (slash) *slash = 0;
+    InitOnceExecuteOnce(&s_pso_lib_cs_once, rsx_pso_cs_init, NULL, NULL);
+    void* buf = NULL;
+    SIZE_T sz = 0;
+    LONG flushed_dirty = 0;
 
-    wchar_t temp[MAX_PATH];
-    if (GetTempFileNameW(dir, L"pso", 0, temp)) {
-        FILE* f = _wfopen(temp, L"wb");
-        if (f) {
-            int ok = (fwrite(buf, 1, sz, f) == sz);
-            if (fclose(f) == 0 && ok &&
-                MoveFileExW(temp, s_pso_cache_path, MOVEFILE_REPLACE_EXISTING)) {
-                InterlockedExchange(&s_pso_lib_dirty, 0);
-                s_pso_lib_saved_bytes = sz;
-                free(buf);
-                return;
+    EnterCriticalSection(&s_pso_lib_cs);
+    if (s_pso_lib) {
+        flushed_dirty = InterlockedCompareExchange(&s_pso_lib_dirty, 0, 0);
+        if (flushed_dirty > 0) {
+            sz = s_pso_lib->lpVtbl->GetSerializedSize(s_pso_lib);
+            if (sz >= 16 && sz <= RSX_PSO_LIB_LIMIT) {
+                buf = malloc(sz);
+                if (buf && FAILED(s_pso_lib->lpVtbl->Serialize(s_pso_lib, buf, sz))) {
+                    free(buf);
+                    buf = NULL;
+                }
             }
         }
-        DeleteFileW(temp);
     }
-    free(buf);
+    LeaveCriticalSection(&s_pso_lib_cs);
+
+    if (buf) {
+        wchar_t dir[MAX_PATH];
+        wcscpy_s(dir, MAX_PATH, s_pso_cache_path);
+        wchar_t* slash = wcsrchr(dir, L'\\');
+        if (slash) *slash = 0;
+
+        wchar_t temp[MAX_PATH];
+        if (GetTempFileNameW(dir, L"pso", 0, temp)) {
+            FILE* f = _wfopen(temp, L"wb");
+            if (f) {
+                int ok = (fwrite(buf, 1, sz, f) == sz);
+                if (fclose(f) == 0 && ok &&
+                    MoveFileExW(temp, s_pso_cache_path, MOVEFILE_REPLACE_EXISTING)) {
+                    EnterCriticalSection(&s_pso_lib_cs);
+                    LONG cur = InterlockedCompareExchange(&s_pso_lib_dirty, 0, 0);
+                    InterlockedExchange(&s_pso_lib_dirty, cur > flushed_dirty ? (cur - flushed_dirty) : 0);
+                    s_pso_lib_saved_bytes = sz;
+                    LeaveCriticalSection(&s_pso_lib_cs);
+                } else {
+                    DeleteFileW(temp);
+                }
+            } else {
+                DeleteFileW(temp);
+            }
+        }
+        free(buf);
+    }
+
+    InterlockedExchange(&s_pso_flushing, 0);
+}
+
+static void rsx_pso_cache_save(void)
+{
+    rsx_pso_cache_save_ex(1);
 }
 
 static void rsx_pso_cache_init(ID3D12Device* device)
 {
     if (!device || s_pso_lib) return;
+    InitOnceExecuteOnce(&s_pso_lib_cs_once, rsx_pso_cs_init, NULL, NULL);
     if (getenv("RSX_NO_PSO_DISK_CACHE")) {
         fprintf(stderr, "[D3D12-PSO] disk cache disabled by RSX_NO_PSO_DISK_CACHE\n");
         return;
@@ -216,15 +254,42 @@ static void rsx_pso_cache_init(ID3D12Device* device)
     }
 }
 
+static HRESULT rsx_pso_cache_try_load_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd,
+                                               ID3D12PipelineState** out_pso)
+{
+    if (!s_pso_lib || !pd || !out_pso) return E_FAIL;
+    InitOnceExecuteOnce(&s_pso_lib_cs_once, rsx_pso_cs_init, NULL, NULL);
+    wchar_t name[48];
+    rsx_pso_cache_make_name(pd, name);
+    EnterCriticalSection(&s_pso_lib_cs);
+    HRESULT hr_load = s_pso_lib
+        ? s_pso_lib->lpVtbl->LoadGraphicsPipeline(
+              s_pso_lib, name, pd, &IID_ID3D12PipelineState, (void**)out_pso)
+        : E_FAIL;
+    LeaveCriticalSection(&s_pso_lib_cs);
+    if (SUCCEEDED(hr_load) && *out_pso) {
+        InterlockedIncrement(&s_pso_lib_hits);
+        return S_OK;
+    }
+    return E_FAIL;
+}
+
 static HRESULT rsx_pso_cache_create_graphics(ID3D12Device* device,
                                              const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd,
                                              ID3D12PipelineState** out_pso)
 {
     wchar_t name[48];
+    int have_name = 0;
     if (s_pso_lib) {
+        InitOnceExecuteOnce(&s_pso_lib_cs_once, rsx_pso_cs_init, NULL, NULL);
         rsx_pso_cache_make_name(pd, name);
-        HRESULT hr_load = s_pso_lib->lpVtbl->LoadGraphicsPipeline(
-            s_pso_lib, name, pd, &IID_ID3D12PipelineState, (void**)out_pso);
+        have_name = 1;
+        EnterCriticalSection(&s_pso_lib_cs);
+        HRESULT hr_load = s_pso_lib
+            ? s_pso_lib->lpVtbl->LoadGraphicsPipeline(
+                  s_pso_lib, name, pd, &IID_ID3D12PipelineState, (void**)out_pso)
+            : E_FAIL;
+        LeaveCriticalSection(&s_pso_lib_cs);
         if (SUCCEEDED(hr_load) && *out_pso) {
             InterlockedIncrement(&s_pso_lib_hits);
             return S_OK;
@@ -234,8 +299,13 @@ static HRESULT rsx_pso_cache_create_graphics(ID3D12Device* device,
 
     HRESULT hr = device->lpVtbl->CreateGraphicsPipelineState(
         device, pd, &IID_ID3D12PipelineState, (void**)out_pso);
-    if (SUCCEEDED(hr) && *out_pso && s_pso_lib) {
-        if (SUCCEEDED(s_pso_lib->lpVtbl->StorePipeline(s_pso_lib, name, *out_pso))) {
+    if (SUCCEEDED(hr) && *out_pso && s_pso_lib && have_name) {
+        EnterCriticalSection(&s_pso_lib_cs);
+        HRESULT hr_store = s_pso_lib
+            ? s_pso_lib->lpVtbl->StorePipeline(s_pso_lib, name, *out_pso)
+            : E_FAIL;
+        LeaveCriticalSection(&s_pso_lib_cs);
+        if (SUCCEEDED(hr_store)) {
             InterlockedIncrement(&s_pso_lib_stored);
             InterlockedIncrement(&s_pso_lib_dirty);
         }
@@ -251,7 +321,7 @@ static void rsx_pso_cache_maybe_flush(void)
     ULONGLONG now = GetTickCount64();
     if (dirty >= 32 || (now - s_last_flush) >= 3000ull) {
         s_last_flush = now;
-        rsx_pso_cache_save();
+        rsx_pso_cache_save_ex(0);
     }
 }
 
@@ -270,7 +340,9 @@ static void rsx_pso_cache_report(void)
 
 static void rsx_pso_cache_shutdown(void)
 {
-    rsx_pso_cache_save();
+    rsx_pso_cache_save_ex(1);
+    InitOnceExecuteOnce(&s_pso_lib_cs_once, rsx_pso_cs_init, NULL, NULL);
+    EnterCriticalSection(&s_pso_lib_cs);
     if (s_pso_lib) {
         s_pso_lib->lpVtbl->Release(s_pso_lib);
         s_pso_lib = NULL;
@@ -279,6 +351,7 @@ static void rsx_pso_cache_shutdown(void)
         free(s_pso_lib_blob);
         s_pso_lib_blob = NULL;
     }
+    LeaveCriticalSection(&s_pso_lib_cs);
 }
 
 #endif

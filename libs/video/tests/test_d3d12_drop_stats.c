@@ -182,6 +182,100 @@ int main(void)
         ppu_vm_size = 0;
     }
 
+    /* Ignored Edge ring-buffer labels must short-circuit d3d12_sync_main_rts
+     * only while the RSX is still targeting the same dirty sync RT. */
+    {
+        memset(s_main_rt_sync_ignore_mask, 0, sizeof(s_main_rt_sync_ignore_mask));
+        s_d3d.initialized = 1;
+        s_has_main_rt_draw = 1;
+        s_has_sync_rt_draw = 1;
+        s_dirty_sync_rt_off = 0x1000u;
+        s_main_rt_sync_first = 0x1000u;
+        s_main_rt_sync_end = 0x2000u;
+        rsx_state st_sync = {0};
+        st_sync.color_target = 1;
+        st_sync.surface_color_dma[0] = 0xFEED0001u;
+        st_sync.surface_color_offset[0] = 0x1000u;
+        s_d3d.current_rsx_state = &st_sync;
+        rsx_d3d12_backend_ignore_main_rt_sync_label(0x0F0u);
+        CHECK(d3d12_main_rt_sync_label_ignored(0x0F0u) == 1,
+              "ignored Edge ring label is skipped by sync_main_rts");
+        CHECK(d3d12_main_rt_sync_label_ignored(0x480u) == 0,
+              "non-ignored texture label is still checked by sync_main_rts");
+        CHECK(d3d12_current_rt_matches_sync(0x1000u) == 1,
+              "current RT matches dirty MAIN-RAM sync RT");
+        /* Ensure d3d12_sync_main_rts returns early for ignored label while still on dirty sync RT. */
+        s_d3d.draw_count = 1;
+        d3d12_sync_main_rts(NULL, 0x0F0u);
+        CHECK(s_sync_main_rts_flush == 0,
+              "d3d12_sync_main_rts does not flush on ignored Edge ring label while still on sync RT");
+        st_sync.surface_color_offset[0] = 0x2000u;
+        CHECK(d3d12_current_rt_matches_sync(0x1000u) == 0,
+              "switching surface offset no longer matches dirty sync RT");
+        st_sync.surface_color_offset[0] = 0x1000u;
+        st_sync.surface_color_dma[0] = 0xFEED0000u;
+        CHECK(d3d12_current_rt_matches_sync(0x1000u) == 0,
+              "switching surface DMA to local VRAM no longer matches dirty sync RT");
+        st_sync.surface_color_dma[0] = 0xFEED0001u;
+        st_sync.color_target = 0;
+        CHECK(d3d12_current_rt_matches_sync(0x1000u) == 0,
+              "disabling color target no longer matches dirty sync RT");
+        s_d3d.current_rsx_state = NULL;
+        s_d3d.draw_count = 0;
+        s_has_main_rt_draw = 0;
+        s_has_sync_rt_draw = 0;
+        s_dirty_sync_rt_off = 0;
+        s_main_rt_sync_first = 0;
+        s_main_rt_sync_end = 0;
+        s_d3d.initialized = 0;
+        memset(s_main_rt_sync_ignore_mask, 0, sizeof(s_main_rt_sync_ignore_mask));
+    }
+
+    /* Async PSO skipping must stay restricted to backbuffer and full-res VRAM
+     * scene targets so offscreen sky/cubemap baking draws are never dropped. */
+    {
+        s_d3d.guest_width = 1280u;
+        s_d3d.guest_height = 720u;
+        D3D12DrawRecord dr = {0};
+        dr.rt_off = 0u;
+        dr.rt_loc = 1u;
+        dr.rt_w = 1280u;
+        dr.rt_h = 720u;
+        CHECK(d3d12_pso_async_rt_allowed(&dr) == 1,
+              "async PSO allowed on backbuffer");
+        dr.rt_off = 0x1110000u;
+        CHECK(d3d12_pso_async_rt_allowed(&dr) == 1,
+              "async PSO allowed on full-res VRAM scene RT");
+        const u32 bake_w[] = {1024u, 1024u, 512u, 64u};
+        const u32 bake_h[] = {512u, 1024u, 512u, 64u};
+        for (int bi = 0; bi < 4; bi++) {
+            dr.rt_w = bake_w[bi];
+            dr.rt_h = bake_h[bi];
+            CHECK(d3d12_pso_async_rt_allowed(&dr) == 0,
+                  "async PSO disallowed on offscreen baking RT");
+        }
+        dr.rt_w = 1280u;
+        dr.rt_h = 720u;
+        dr.rt_loc = 2u;
+        CHECK(d3d12_pso_async_rt_allowed(&dr) == 0,
+              "async PSO disallowed on MAIN-RAM RT");
+        dr.rt_loc = 1u;
+        dr.rt_mrt_loc[0] = 2u;
+        CHECK(d3d12_pso_async_rt_allowed(&dr) == 0,
+              "async PSO disallowed when MRT0 targets MAIN-RAM");
+        dr.rt_mrt_loc[0] = 0u;
+        dr.no_color = 1u;
+        CHECK(d3d12_pso_async_rt_allowed(&dr) == 0,
+              "async PSO disallowed on depth-only draw");
+        s_d3d.guest_width = 0u;
+        s_d3d.guest_height = 0u;
+    }
+
+    /* Video-board readback range must default to synchronous readback (0.4.3
+     * behavior) unless explicitly opted out via PS3RECOMP_MAIN_RB_SYNC=0. */
+    CHECK(main_rt_force_sync() == 1,
+          "main_rt_force_sync defaults to synchronous video-board readback");
+
     /* The report: the driver checks stdout for the line (or its absence). */
     s_d3d12_stats.flips = 1;
     d3d12_print_stats();

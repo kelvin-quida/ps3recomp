@@ -607,8 +607,13 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
           if (data != s_sem_ctx) { static int _l = 0; if (_l++ < 8)
               fprintf(stderr, "[RSX] semaphore context dma = 0x%08X\n", data); }
           s_sem_ctx = data;
+          if (state) state->sem_context_dma = data;
       }
-      if (method == 0x1D6C) { s_sem_off = data; return 0; }
+      if (method == 0x1D6C) {
+          s_sem_off = data;
+          if (state) state->sem_offset = data;
+          return 0;
+      }
       if ((method == 0x1D70 || method == 0x1D74) && s_sem_ctx == 0xFEED0001u) {
         extern void vm_write32(uint32_t a, uint32_t v);
         extern u32 gcm_io_offset_to_ea(u32 io);
