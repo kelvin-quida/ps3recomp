@@ -688,7 +688,7 @@ typedef struct {
     D3D12_RESOURCE_STATES edge_gpu_ib_st;
     ID3D12Resource*       edge_cull_verts;      /* DEFAULT + UAV, float4 per active vert */
     D3D12_RESOURCE_STATES edge_cull_verts_st;
-    ID3D12Resource*       edge_gpu_args;        /* DEFAULT + UAV, DrawIndexedIndirectArgs */
+    ID3D12Resource*       edge_gpu_args;        /* DEFAULT, DrawIndexedIndirectArgs */
     D3D12_RESOURCE_STATES edge_gpu_args_st;
     u32                   edge_job_count;
     u32                   edge_dec_groups;
@@ -1941,9 +1941,6 @@ static int cs_edge_ensure_ready(void)
         "ByteAddressBuffer cull_verts : register(t1);\n"
         "ByteAddressBuffer tiles : register(t2);\n"
         "RWByteAddressBuffer dst_ib : register(u0);\n"
-        "RWByteAddressBuffer draw_args : register(u1);\n"
-        "groupshared uint gs_count;\n"
-        "groupshared uint gs_base;\n"
         "uint bswap32(uint v) {\n"
         "    return ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | (v >> 24);\n"
         "}\n"
@@ -1968,96 +1965,84 @@ static int cs_edge_ensure_ready(void)
         "};\n"
         "[numthreads(64, 1, 1)]\n"
         "void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {\n"
-        "    if (gtid.x == 0u) gs_count = 0u;\n"
-        "    GroupMemoryBarrierWithGroupSync();\n"
         "    uint2 tile = tiles.Load2(gid.x * 8u);\n"
         "    uint param_off = tile.x;\n"
         "    uint t = tile.y + gtid.x;\n"
         "    uint num_tris = rd_u32(param_off + 8u);\n"
-        "    uint job_id   = rd_u32(param_off + 32u);\n"
-        "    bool keep = false;\n"
-        "    uint i0 = 0u, i1 = 0u, i2 = 0u, ib_base = 0u;\n"
-        "    if (t < num_tris) {\n"
-        "        uint idx_off    = rd_u32(param_off + 12u);\n"
-        "        uint raw_base   = rd_u32(param_off + 16u);\n"
-        "        uint cull_vbase = rd_u32(param_off + 24u);\n"
-        "        ib_base         = rd_u32(param_off + 28u);\n"
-        "        uint has_cull   = rd_u32(param_off + 52u);\n"
-        "        uint ibo = raw_base + idx_off + t * 6u;\n"
-        "        uint2 iw = in_buf.Load2(ibo & ~3u);\n"
-        "        uint iw0 = bswap32(iw.x);\n"
-        "        uint iw1 = bswap32(iw.y);\n"
-        "        if ((ibo & 2u) == 0u) {\n"
-        "            i0 = iw0 >> 16; i1 = iw0 & 0xFFFFu; i2 = iw1 >> 16;\n"
-        "        } else {\n"
-        "            i0 = iw0 & 0xFFFFu; i1 = iw1 >> 16; i2 = iw1 & 0xFFFFu;\n"
-        "        }\n"
-        "        keep = true;\n"
-        "        if (has_cull != 0u) {\n"
-        "            uint is_msaa4      = rd_u32(param_off + 56u);\n"
-        "            uint clip_and_mask = rd_u32(param_off + 60u);\n"
-        "            uint check_winding = rd_u32(param_off + 64u);\n"
-        "            uint flip_wind     = rd_u32(param_off + 68u);\n"
-        "            int  mask_sub      = asint(rd_u32(param_off + 72u));\n"
-        "            float sw           = asfloat(rd_u32(param_off + 76u));\n"
-        "            float sh           = asfloat(rd_u32(param_off + 80u));\n"
-        "            uint4 v0 = cull_verts.Load4((cull_vbase + i0) * 16u);\n"
-        "            uint4 v1 = cull_verts.Load4((cull_vbase + i1) * 16u);\n"
-        "            uint4 v2 = cull_verts.Load4((cull_vbase + i2) * 16u);\n"
-        "            keep = ((v0.z & v1.z & v2.z & clip_and_mask) == 0u);\n"
-        "            float x0 = asfloat(v0.x), y0 = asfloat(v0.y);\n"
-        "            float x1 = asfloat(v1.x), y1 = asfloat(v1.y);\n"
-        "            float x2 = asfloat(v2.x), y2 = asfloat(v2.y);\n"
-        "            float min_x = min(x0, min(x1, x2));\n"
-        "            float max_x = max(x0, max(x1, x2));\n"
-        "            float min_y = min(y0, min(y1, y2));\n"
-        "            float max_y = max(y0, max(y1, y2));\n"
-        "            keep = keep && !(max_x < 0.0 || min_x > sw || max_y < 0.0 || min_y > sh);\n"
-        "            if (keep && (((v0.z | v1.z | v2.z) & 1u) == 0u)) {\n"
-        "                if (check_winding != 0u) {\n"
-        "                    float dx02 = x0 - x2, dy02 = y0 - y2;\n"
-        "                    float dx12 = x1 - x2, dy12 = y1 - y2;\n"
-        "                    float perim = abs(dx02) + abs(dx12) + abs(dy02) + abs(dy12);\n"
-        "                    float eps = perim * asfloat(0x34000000u) + asfloat(0x28800000u);\n"
-        "                    float det = dx12 * dy02 - dy12 * dx02 + eps;\n"
-        "                    float sdet = (flip_wind != 0u) ? -det : det;\n"
-        "                    if (det == eps || sdet < 0.0) keep = false;\n"
-        "                }\n"
-        "                if (keep) {\n"
-        "                    if (is_msaa4 != 0u) {\n"
-        "                        int fx0 = (int)(min_x * 4.0);\n"
-        "                        int fx1 = (int)((max_x + 0.03125) * 4.0);\n"
-        "                        int fy0 = (int)(min_y * 4.0);\n"
-        "                        int fy1 = (int)((max_y + 0.03125) * 4.0);\n"
-        "                        if (fx0 >= fx1 || fy0 >= fy1) {\n"
+        "    if (t >= num_tris) return;\n"
+        "    uint idx_off    = rd_u32(param_off + 12u);\n"
+        "    uint raw_base   = rd_u32(param_off + 16u);\n"
+        "    uint cull_vbase = rd_u32(param_off + 24u);\n"
+        "    uint ib_base    = rd_u32(param_off + 28u);\n"
+        "    uint has_cull   = rd_u32(param_off + 52u);\n"
+        "    uint ibo = raw_base + idx_off + t * 6u;\n"
+        "    uint2 iw = in_buf.Load2(ibo & ~3u);\n"
+        "    uint iw0 = bswap32(iw.x);\n"
+        "    uint iw1 = bswap32(iw.y);\n"
+        "    uint i0, i1, i2;\n"
+        "    if ((ibo & 2u) == 0u) {\n"
+        "        i0 = iw0 >> 16; i1 = iw0 & 0xFFFFu; i2 = iw1 >> 16;\n"
+        "    } else {\n"
+        "        i0 = iw0 & 0xFFFFu; i1 = iw1 >> 16; i2 = iw1 & 0xFFFFu;\n"
+        "    }\n"
+        "    bool keep = true;\n"
+        "    if (has_cull != 0u) {\n"
+        "        uint is_msaa4      = rd_u32(param_off + 56u);\n"
+        "        uint clip_and_mask = rd_u32(param_off + 60u);\n"
+        "        uint check_winding = rd_u32(param_off + 64u);\n"
+        "        uint flip_wind     = rd_u32(param_off + 68u);\n"
+        "        int  mask_sub      = asint(rd_u32(param_off + 72u));\n"
+        "        float sw           = asfloat(rd_u32(param_off + 76u));\n"
+        "        float sh           = asfloat(rd_u32(param_off + 80u));\n"
+        "        uint4 v0 = cull_verts.Load4((cull_vbase + i0) * 16u);\n"
+        "        uint4 v1 = cull_verts.Load4((cull_vbase + i1) * 16u);\n"
+        "        uint4 v2 = cull_verts.Load4((cull_vbase + i2) * 16u);\n"
+        "        keep = ((v0.z & v1.z & v2.z & clip_and_mask) == 0u);\n"
+        "        float x0 = asfloat(v0.x), y0 = asfloat(v0.y);\n"
+        "        float x1 = asfloat(v1.x), y1 = asfloat(v1.y);\n"
+        "        float x2 = asfloat(v2.x), y2 = asfloat(v2.y);\n"
+        "        float min_x = min(x0, min(x1, x2));\n"
+        "        float max_x = max(x0, max(x1, x2));\n"
+        "        float min_y = min(y0, min(y1, y2));\n"
+        "        float max_y = max(y0, max(y1, y2));\n"
+        "        keep = keep && !(max_x < 0.0 || min_x > sw || max_y < 0.0 || min_y > sh);\n"
+        "        if (keep && (((v0.z | v1.z | v2.z) & 1u) == 0u)) {\n"
+        "            if (check_winding != 0u) {\n"
+        "                float dx02 = x0 - x2, dy02 = y0 - y2;\n"
+        "                float dx12 = x1 - x2, dy12 = y1 - y2;\n"
+        "                float perim = abs(dx02) + abs(dx12) + abs(dy02) + abs(dy12);\n"
+        "                float eps = perim * asfloat(0x34000000u) + asfloat(0x28800000u);\n"
+        "                float det = dx12 * dy02 - dy12 * dx02 + eps;\n"
+        "                float sdet = (flip_wind != 0u) ? -det : det;\n"
+        "                if (det == eps || sdet < 0.0) keep = false;\n"
+        "            }\n"
+        "            if (keep) {\n"
+        "                if (is_msaa4 != 0u) {\n"
+        "                    int fx0 = (int)(min_x * 4.0);\n"
+        "                    int fx1 = (int)((max_x + 0.03125) * 4.0);\n"
+        "                    int fy0 = (int)(min_y * 4.0);\n"
+        "                    int fy1 = (int)((max_y + 0.03125) * 4.0);\n"
+        "                    if (fx0 >= fx1 || fy0 >= fy1) {\n"
+        "                        keep = false;\n"
+        "                    } else if ((fx0 >> 2) == (fx1 >> 2) && (fy0 >> 2) == (fy1 >> 2)) {\n"
+        "                        uint xr = (kMsaa4[fy0 & 3] >> ((fx0 & 3) * 8)) & 0xFFu;\n"
+        "                        bool cov = ((uint)fx1 > (xr & 3u) + (uint)(fx0 & ~3));\n"
+        "                        if (!cov && kMsaa4[((fy0 & 3) * 4 + (fy1 & 3)) * 4 + (fx0 & 3)] == 0xFFFFFFFFu)\n"
         "                            keep = false;\n"
-        "                        } else if ((fx0 >> 2) == (fx1 >> 2) && (fy0 >> 2) == (fy1 >> 2)) {\n"
-        "                            uint xr = (kMsaa4[fy0 & 3] >> ((fx0 & 3) * 8)) & 0xFFu;\n"
-        "                            bool cov = ((uint)fx1 > (xr & 3u) + (uint)(fx0 & ~3));\n"
-        "                            if (!cov && kMsaa4[((fy0 & 3) * 4 + (fy1 & 3)) * 4 + (fx0 & 3)] == 0xFFFFFFFFu)\n"
-        "                                keep = false;\n"
-        "                        }\n"
-        "                    } else {\n"
-        "                        int min_ix = (int)(min_x * 2.0);\n"
-        "                        int max_ix = ((int)((max_x + 0.03125) * 2.0)) & mask_sub;\n"
-        "                        int min_iy = (int)(min_y * 2.0);\n"
-        "                        int max_iy = ((int)((max_y + 0.03125) * 2.0)) & mask_sub;\n"
-        "                        if (!(min_ix < max_ix && min_iy < max_iy)) keep = false;\n"
         "                    }\n"
+        "                } else {\n"
+        "                    int min_ix = (int)(min_x * 2.0);\n"
+        "                    int max_ix = ((int)((max_x + 0.03125) * 2.0)) & mask_sub;\n"
+        "                    int min_iy = (int)(min_y * 2.0);\n"
+        "                    int max_iy = ((int)((max_y + 0.03125) * 2.0)) & mask_sub;\n"
+        "                    if (!(min_ix < max_ix && min_iy < max_iy)) keep = false;\n"
         "                }\n"
         "            }\n"
         "        }\n"
         "    }\n"
-        "    uint local_off = 0u;\n"
-        "    if (keep) InterlockedAdd(gs_count, 3u, local_off);\n"
-        "    GroupMemoryBarrierWithGroupSync();\n"
-        "    if (gtid.x == 0u && gs_count > 0u) {\n"
-        "        draw_args.InterlockedAdd(job_id * 20u, gs_count, gs_base);\n"
-        "    }\n"
-        "    GroupMemoryBarrierWithGroupSync();\n"
-        "    if (keep) {\n"
-        "        dst_ib.Store3((ib_base + gs_base + local_off) * 4u, uint3(i0, i1, i2));\n"
-        "    }\n"
+        /* Preserve guest primitive order: write surviving triangles to their
+         * original slot and emit a degenerate (0,0,0) triangle when culled. */
+        "    dst_ib.Store3((ib_base + t * 3u) * 4u, keep ? uint3(i0, i1, i2) : uint3(0, 0, 0));\n"
         "}\n";
 
     /* Root sig 1: CS_EdgeDecompress (mega-dispatch: t0=in_buf, t1=tiles, u0=dst_vb, u1=cull_verts) */
@@ -2113,15 +2098,14 @@ static int cs_edge_ensure_ready(void)
         return 0;
     }
 
-    /* Root sig 2: CS_EdgeCull (mega-dispatch: t0=in_buf, t1=cull_verts, t2=tiles, u0=dst_ib, u1=draw_args) */
-    D3D12_ROOT_PARAMETER rpc[5] = {0};
+    /* Root sig 2: CS_EdgeCull (mega-dispatch: t0=in_buf, t1=cull_verts, t2=tiles, u0=dst_ib) */
+    D3D12_ROOT_PARAMETER rpc[4] = {0};
     rpc[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; rpc[0].Descriptor.ShaderRegister = 0;
     rpc[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; rpc[1].Descriptor.ShaderRegister = 1;
     rpc[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; rpc[2].Descriptor.ShaderRegister = 2;
     rpc[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; rpc[3].Descriptor.ShaderRegister = 0;
-    rpc[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; rpc[4].Descriptor.ShaderRegister = 1;
     D3D12_ROOT_SIGNATURE_DESC rsc = {0};
-    rsc.NumParameters = 5; rsc.pParameters = rpc;
+    rsc.NumParameters = 4; rsc.pParameters = rpc;
     hr = D3D12SerializeRootSignature(&rsc, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
     if (FAILED(hr) || !sig) {
         fprintf(stderr, "[D3D12-CS] edge_cull rootsig failed 0x%08lX: %s\n",
@@ -2229,7 +2213,7 @@ static int cs_edge_ensure_ready(void)
 
     s_d3d.edge_gpu_ready = 1;
     __atomic_store_n(&s_eg_ready, 1, __ATOMIC_RELEASE);
-    fprintf(stderr, "[D3D12-CS] CS_EdgeDecompress + CS_EdgeCull v3 ready (mega-dispatch+skin+bs, in=%uMBx2 vb=%uMB ib=%uMB cull=%uMB)\n",
+    fprintf(stderr, "[D3D12-CS] CS_EdgeDecompress + CS_EdgeCull v3 ready (mega-dispatch+skin+bs+ordered, in=%uMBx2 vb=%uMB ib=%uMB cull=%uMB)\n",
             EDGE_GPU_IN_MAX_BYTES >> 20, EDGE_GPU_VB_MAX_BYTES >> 20,
             (EDGE_GPU_IB_MAX_INDICES * 4u) >> 20, (EDGE_GPU_CULL_MAX_VERTS * 16u) >> 20);
     return 1;
@@ -10731,10 +10715,10 @@ static void render_frame_exec(const D3D12RenderJob* job)
         ab.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         ab.Transition.pResource = s_d3d.edge_gpu_args;
         ab.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        ab.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        ab.Transition.StateAfter = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
         ab.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &ab);
-        s_d3d.edge_gpu_args_st = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        s_d3d.edge_gpu_args_st = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
 
         const D3D12_GPU_VIRTUAL_ADDRESS in_va =
             s_d3d.edge_in_buf->lpVtbl->GetGPUVirtualAddress(s_d3d.edge_in_buf) +
@@ -10771,7 +10755,7 @@ static void render_frame_exec(const D3D12RenderJob* job)
         s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 2, cvb);
         s_d3d.edge_cull_verts_st = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
-        /* Pass 2: CS_EdgeCull (mega-dispatch) */
+        /* Pass 2: CS_EdgeCull (mega-dispatch, ordered emission with degenerate culled tris) */
         if (rf_edge_cull_groups > 0u) {
             s_d3d.cmd_list->lpVtbl->SetComputeRootSignature(s_d3d.cmd_list, s_d3d.cs_edge_cull_rs);
             s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, s_d3d.cs_edge_cull_pso);
@@ -10781,36 +10765,27 @@ static void render_frame_exec(const D3D12RenderJob* job)
             s_d3d.cmd_list->lpVtbl->SetComputeRootShaderResourceView(s_d3d.cmd_list, 2, cull_tiles_va);
             s_d3d.cmd_list->lpVtbl->SetComputeRootUnorderedAccessView(
                 s_d3d.cmd_list, 3, s_d3d.edge_gpu_ib->lpVtbl->GetGPUVirtualAddress(s_d3d.edge_gpu_ib));
-            s_d3d.cmd_list->lpVtbl->SetComputeRootUnorderedAccessView(
-                s_d3d.cmd_list, 4, s_d3d.edge_gpu_args->lpVtbl->GetGPUVirtualAddress(s_d3d.edge_gpu_args));
             s_d3d.cmd_list->lpVtbl->Dispatch(s_d3d.cmd_list, rf_edge_cull_groups, 1u, 1u);
         }
 
         /* Final batched barrier -> graphics readable states */
-        D3D12_RESOURCE_BARRIER fb[6];
+        D3D12_RESOURCE_BARRIER fb[4];
         memset(fb, 0, sizeof(fb));
         fb[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; fb[0].UAV.pResource = s_d3d.gf_raw_vb_gpu;
         fb[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; fb[1].UAV.pResource = s_d3d.edge_gpu_ib;
-        fb[2].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; fb[2].UAV.pResource = s_d3d.edge_gpu_args;
+        fb[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        fb[2].Transition.pResource = s_d3d.gf_raw_vb_gpu;
+        fb[2].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        fb[2].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        fb[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         fb[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        fb[3].Transition.pResource = s_d3d.gf_raw_vb_gpu;
+        fb[3].Transition.pResource = s_d3d.edge_gpu_ib;
         fb[3].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        fb[3].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        fb[3].Transition.StateAfter = D3D12_RESOURCE_STATE_INDEX_BUFFER;
         fb[3].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        fb[4].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        fb[4].Transition.pResource = s_d3d.edge_gpu_ib;
-        fb[4].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        fb[4].Transition.StateAfter = D3D12_RESOURCE_STATE_INDEX_BUFFER;
-        fb[4].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        fb[5].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        fb[5].Transition.pResource = s_d3d.edge_gpu_args;
-        fb[5].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        fb[5].Transition.StateAfter = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-        fb[5].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 6, fb);
+        s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 4, fb);
         s_d3d.gf_raw_vb_gpu_st = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         s_d3d.edge_gpu_ib_st   = D3D12_RESOURCE_STATE_INDEX_BUFFER;
-        s_d3d.edge_gpu_args_st = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
         s_perf_cs_edge_jobs += rf_edge_job_count;
     }
 
@@ -15556,9 +15531,9 @@ static int edge_try_draw_indexed(const rsx_state* st, int vs_idx, u32 req_mask, 
     }
     s_d3d.gf_raw_offset = sim_gf_off;
 
-    /* Initial indirect draw arguments (IndexCountPerInstance starts at 0; CS_EdgeCull atomically adds 3 per surviving tri) */
+    /* Ordered emission retains all triangle slots; culled slots hold degenerate (0,0,0). */
     D3D12_DRAW_INDEXED_ARGUMENTS args = {0};
-    args.IndexCountPerInstance = 0;
+    args.IndexCountPerInstance = total_ib_idx;
     args.InstanceCount = 1;
     args.StartIndexLocation = ib_base;
     args.BaseVertexLocation = (INT)base_ix;

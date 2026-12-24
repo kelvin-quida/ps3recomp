@@ -202,6 +202,30 @@ static void spu_put_watch_hit(const spu_context* spu, uint32_t lsa, uint64_t ea,
 }
 
 /*
+ * Copy an SPU PUT payload into guest RAM so word 0 lands last with release
+ * semantics. Real SPU Edge jobs unpark an RSX jump-to-self hole by overwriting
+ * its header; forward memcpy would expose word 0 before tail bytes are written.
+ */
+static inline void spu_put_copy(uint8_t* dst, const uint8_t* src, uint32_t size)
+{
+    if (size >= 4u && (((uintptr_t)dst & 3u) == 0u)) {
+        if (size > 4u)
+            memcpy(dst + 4u, src + 4u, size - 4u);
+        uint32_t w0;
+        memcpy(&w0, src, 4u);
+#if defined(__clang__) || defined(__GNUC__)
+        __atomic_store_n((uint32_t*)dst, w0, __ATOMIC_RELEASE);
+#elif defined(_MSC_VER)
+        _InterlockedExchange((volatile long*)dst, (long)w0);
+#else
+        memcpy(dst, &w0, 4u);
+#endif
+    } else {
+        memcpy(dst, src, size);
+    }
+}
+
+/*
  * Execute a single DMA transfer between local store and main memory.
  * Returns 0 on success, -1 on error.
  */
@@ -756,7 +780,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
             /* Lines the unlocked pass left for the locked one: a 16 KiB
              * transfer spans at most 129 lines. */
             uint64_t locked_lines[3] = {0, 0, 0};
-            if (span_reserved && a0 != a1 && ((a1 - a0) >> 7) < 64u * 3u) {
+            if (span_reserved && a0 != a1 && size > 256u && ((a1 - a0) >> 7) < 64u * 3u) {
                 const uint32_t ea32 = (uint32_t)ea;
                 uint32_t i = 0;
                 for (uint32_t a = a0; ; a += 128u, i++) {
@@ -782,14 +806,14 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                 spu_lockline_unlock();
             } else if (span_reserved) {
                 spu_lockline_lock();
-                memcpy(ea_ptr, ls_ptr, size);
+                spu_put_copy(ea_ptr, ls_ptr, size);
                 for (uint32_t a = a0; ; a += 128u) {
                     if (spu_coh_is_reserved(a)) spu_coh_notify_write_except(a, spu);
                     if (a == a1) break;
                 }
                 spu_lockline_unlock();
             } else {
-                memcpy(ea_ptr, ls_ptr, size);
+                spu_put_copy(ea_ptr, ls_ptr, size);
                 for (uint32_t a = a0; ; a += 128u) {
                     if (spu_coh_is_reserved(a)) {
                         spu_lockline_lock();

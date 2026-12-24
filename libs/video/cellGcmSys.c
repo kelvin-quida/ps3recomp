@@ -3013,7 +3013,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
             why = "no-io-mapping";
             break;
         }
-        u32 w = vm_read32(ea);
+        u32 w;
+#if defined(__clang__) || defined(__GNUC__)
+        { uint32_t w_raw = __atomic_load_n((const uint32_t*)(vm_base + ea), __ATOMIC_ACQUIRE);
+          w = ps3_bswap32(w_raw); }
+#else
+        w = vm_read32(ea);
+#endif
         /* Only remember offsets BELOW put -- those are positions in the
          * ring the title is writing. A park in another region is where the
          * walker gave up, not how far it got through the ring. */
