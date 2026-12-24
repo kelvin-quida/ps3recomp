@@ -30,6 +30,7 @@ extern "C" {
 
 /* The guest mftb/mftbu clock: one global monotonic counter, host time scaled
  * to the PS3 timebase. Called from every lifted mftb site (ppu_lifter.py). */
+extern void (*g_ps3_timebase_pre_hook)(void);
 uint64_t ppu_timebase_now(void);
 
 /* The guest's system time in microseconds: what sys_time_get_system_time

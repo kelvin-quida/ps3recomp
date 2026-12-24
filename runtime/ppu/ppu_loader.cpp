@@ -1133,6 +1133,20 @@ static inline void ppu_resv_break(uint64_t addr)   /* MUST hold g_resv_lock */
         if (c && c->reserve_addr == a) c->reserve_addr = PPU_RESV_INVALID;
     }
 }
+static inline void ppu_resv_break64(uint64_t addr) /* MUST hold g_resv_lock */
+{
+    ppu_context* self = g_active_ctx;
+    const uint64_t a0 = (uint32_t)addr;
+    const uint64_t a1 = (uint32_t)(addr + 4);
+    if (((a0 & 127u) <= 120u) && ppu_resv_line_clear(self, (uint32_t)a0)) return;
+    long n = __atomic_load_n(&g_resv_ctx_n, __ATOMIC_ACQUIRE);
+    for (long i = 0; i < n; i++) {
+        ppu_context* c = g_resv_ctxs[i];
+        if (!c) continue;
+        const uint64_t ra = c->reserve_addr;
+        if (ra == a0 || ra == a1) c->reserve_addr = PPU_RESV_INVALID;
+    }
+}
 /* RESV_DIAG: detect a stwcx whose ctx isn't in the registry -- if that fires,
  * that thread's reservations are never broken by others (ABA slips through), and
  * the fix is to register it (not plain-store invalidation). One line per ctx. */
@@ -1195,7 +1209,11 @@ extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
      * reserved. If an SPU's PUTLLC never succeeds for "no reservation", the
      * PPU hammering the same 128-byte line is one of only two agents that can
      * be taking it. */
-    if (coh) { static int s_w = -1;
+    static int s_stwcx_diag = -1;
+    if (__builtin_expect(s_stwcx_diag < 0, 0))
+        s_stwcx_diag = (getenv("SPU_PUTLLC_WHY") || getenv("PPU_CASWATCH") || getenv("PPU_CAS_FAIL")) ? 1 : 0;
+    if (__builtin_expect(s_stwcx_diag && coh, 0)) {
+        static int s_w = -1;
         if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
         if (s_w) { static unsigned long long n;
             if ((++n % 100000) == 1)
@@ -1214,8 +1232,12 @@ extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
         if (ok) spu_coh_notify_write((uint32_t)ea);
         spu_lockline_unlock();
     }
-    if (ok) ppu_resv_break(ea);
+    if (ok) {
+        if (coh) { if (self) self->reserve_addr = PPU_RESV_INVALID; }
+        else ppu_resv_break(ea);
+    }
     resv_unlock(L);
+    if (__builtin_expect(s_stwcx_diag != 0, 0)) {
     /* PPU_CASWATCH=<hex ea>: log successful stwcx. on that 128-byte line.
      * PPU_WWATCH hooks plain stores only; an atomic counter (a semaphore an SPU
      * spins on) is written exclusively through here and looked untouched. */
@@ -1258,6 +1280,7 @@ extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
               for (int j = 0; j < cf_used; j++) cf_n[j] = 0;
           }
       } }
+    }
     /* Gate on the armed window before the call: this sits on EVERY successful
      * stwcx., which locks use, so the disabled cost has to be two compares and
      * no call at all. */
@@ -1290,7 +1313,10 @@ extern "C" int ppu_stdcx64(uint64_t ea, uint64_t expected, uint64_t val)
         if (ok) spu_coh_notify_write((uint32_t)ea);
         spu_lockline_unlock();
     }
-    if (ok) { ppu_resv_break(ea); ppu_resv_break(ea + 4); }  /* 8-byte store spans two words */
+    if (ok) {
+        if (coh && ((ea & 127u) <= 120u)) { if (self) self->reserve_addr = PPU_RESV_INVALID; }
+        else ppu_resv_break64(ea);
+    }
     resv_unlock(L);
     if (ok && g_ww_lo && (uint32_t)ea + 4u >= g_ww_lo && (uint32_t)ea < g_ww_hi) {
         /* Report as two words: the watch window is word-granular, and a
@@ -2368,10 +2394,10 @@ static ppu_fn ppu_lookup(uint32_t a);
 static ppu_fn ppu_lookup_icall(uint32_t a)
 {
     struct IcSlot { uint32_t addr, gen; ppu_fn fn; };
-    static PPU_THREAD_LOCAL IcSlot t_ic[512];
-    IcSlot& s = t_ic[(a >> 2) & 511u];
+    static PPU_THREAD_LOCAL IcSlot t_ic[4096];
+    IcSlot& s = t_ic[((a >> 2) ^ (a >> 14)) & 4095u];
     const uint32_t gen = __atomic_load_n(&g_fn_gen, __ATOMIC_ACQUIRE);
-    if (s.fn && s.addr == a && s.gen == gen) return s.fn;
+    if (__builtin_expect(s.fn && s.addr == a && s.gen == gen, 1)) return s.fn;
     ppu_fn fn = ppu_lookup(a);
     if (fn) { s.addr = a; s.gen = gen; s.fn = fn; }
     return fn;
@@ -2756,8 +2782,39 @@ extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target)
     ps3_indirect_call(ctx);
 }
 
+static int icall_diag_enabled(void)
+{
+    return (getenv("PPU_CSCHECK") || getenv("PS3_ICALL_GATE") ||
+            getenv("BCTRL_RING") || getenv("PS3_BREADCRUMB") ||
+            getenv("PPU_TOCWATCH") || getenv("PS3_CALLTRACE") ||
+            getenv("FLOW_FORCE_RTCFG") || getenv("SPURS_TRACE") ||
+            getenv("PS3_PRX_CALLTRACE") || getenv("PPU_TOCFIX") ||
+            getenv("PPU_RETWATCH")) ? 1 : 0;
+}
+
 extern "C" void ps3_indirect_call(ppu_context* ctx)
 {
+    static int s_diag = -1;
+    if (__builtin_expect(s_diag < 0, 0)) s_diag = icall_diag_enabled();
+    if (__builtin_expect(!s_diag && !g_icall_target_set, 1)) {
+        g_active_ctx = ctx;
+        const uint32_t addr = (uint32_t)ctx->ctr;
+        if (__builtin_expect(addr != 0, 1)) {
+            ppu_fn fn = ppu_lookup_icall(addr);
+            int& s_depth = g_dispatch_depth;
+            if (__builtin_expect(fn != nullptr && s_depth <= 4000, 1)) {
+                s_depth++;
+                fn(ctx);
+                while (__builtin_expect(g_trampoline_fn != nullptr, 0)) {
+                    void (*tf)(void*) = g_trampoline_fn;
+                    g_trampoline_fn = 0;
+                    tf(ctx);
+                }
+                s_depth--;
+                return;
+            }
+        }
+    }
     static int on = -1;
     if (on < 0) on = getenv("PPU_CSCHECK") ? 1 : 0;
     { static int hg = -1; if (hg < 0) hg = getenv("PS3_ICALL_GATE") ? 1 : 0;

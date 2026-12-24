@@ -67,8 +67,12 @@ int lv2_deadline_passed(int64_t deadline)
  * polled. Overflow-safe split multiply (rem < qpf, so
  * rem * 79.8e6 < ~8e14 << 2^63).
  * -----------------------------------------------------------------------*/
+void (*g_ps3_timebase_pre_hook)(void) = NULL;
+
 uint64_t ppu_timebase_now(void)
 {
+    if (__builtin_expect(g_ps3_timebase_pre_hook != NULL, 0))
+        g_ps3_timebase_pre_hook();
 #ifdef _WIN32
     /* Counted from HOST boot, as the PS3 timebase counts from console boot
      * and as the POSIX path below does. A per-process anchor made every
